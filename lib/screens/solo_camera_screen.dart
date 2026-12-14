@@ -11,6 +11,7 @@ import '../widgets/live_camera_tile.dart';
 /// - Manual quality selector pill (Auto / 4K / 1440p / 1080p / 720p / 480p / 360p).
 /// - Auto-shown press-and-hold Hardware PTZ Control Pad when `camera.isPtzSupported == true`.
 class SoloCameraScreen extends StatefulWidget {
+  final String siteId;
   final BlueIrisClient client;
   final List<CameraInfo> cameras;
   final int initialIndex;
@@ -19,6 +20,7 @@ class SoloCameraScreen extends StatefulWidget {
 
   const SoloCameraScreen({
     super.key,
+    required this.siteId,
     required this.client,
     required this.cameras,
     required this.initialIndex,
@@ -38,6 +40,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   bool _hudVisible = true;
   bool _ptzOpen = false;
   bool _isZoomed = false;
+  double _currentScale = 1.0;
   Timer? _hudTimer;
   int? _activePtzButton;
 
@@ -67,8 +70,33 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   void _onZoomChanged() {
     final scale = _zoomController.value.getMaxScaleOnAxis();
     final zoomed = scale > 1.05;
-    if (zoomed != _isZoomed && mounted) {
-      setState(() => _isZoomed = zoomed);
+    if ((zoomed != _isZoomed || (scale - _currentScale).abs() > 0.05) && mounted) {
+      setState(() {
+        _isZoomed = zoomed;
+        _currentScale = scale;
+      });
+    }
+  }
+
+  void _setZoomScale(double targetScale) {
+    final clamped = targetScale.clamp(1.0, 8.0);
+    if (clamped <= 1.02) {
+      _zoomController.value = Matrix4.identity();
+    } else {
+      final size = MediaQuery.of(context).size;
+      final dx = (size.width / 2) * (1 - clamped);
+      final dy = (size.height / 2) * (1 - clamped);
+      _zoomController.value = Matrix4.diagonal3Values(clamped, clamped, 1.0)
+        ..setTranslationRaw(dx, dy, 0.0);
+    }
+    _scheduleHudHide();
+  }
+
+  void _toggleDoubleTapZoom() {
+    if (_isZoomed) {
+      _setZoomScale(1.0);
+    } else {
+      _setZoomScale(2.5);
     }
   }
 
@@ -128,14 +156,14 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
               final pageCam = widget.cameras[idx];
               return GestureDetector(
                 onTap: _toggleHud,
-                onDoubleTap: () {
-                  _zoomController.value = Matrix4.identity();
-                },
+                onDoubleTap: _toggleDoubleTapZoom,
                 child: InteractiveViewer(
                   transformationController: _zoomController,
                   minScale: 1.0,
                   maxScale: 8.0,
                   child: LiveCameraTile(
+                    key: ValueKey('solo_${widget.siteId}_${pageCam.id}'),
+                    siteId: widget.siteId,
                     client: widget.client,
                     camera: pageCam,
                     quality: idx == _currentIndex ? _selectedQuality : VideoQuality.auto,
@@ -143,6 +171,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                     isCellular: widget.isCellular,
                     isAppActive: idx == _currentIndex,
                     streamEpoch: 0,
+                    showNameOverlay: false,
                     onTap: _toggleHud,
                     onAuthExpired: widget.onAuthExpired,
                   ),
@@ -226,6 +255,54 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                               ))
                           .toList(),
                       child: _hudChip('${_selectedQuality.label} ▾'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          // Bottom-left one-tap Digital Zoom controls (- / 1.0x / +) alongside pinch-to-zoom & double-tap
+          if (_hudVisible)
+            Positioned(
+              left: 14,
+              bottom: MediaQuery.of(context).padding.bottom + 18,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xCC121620),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF333A4A)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GestureDetector(
+                      onTap: () => _setZoomScale(_currentScale - 0.75),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        child: Icon(Icons.zoom_out, color: Colors.white, size: 20),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => _setZoomScale(1.0),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                        child: Text(
+                          '${_currentScale.toStringAsFixed(1)}×',
+                          style: TextStyle(
+                            color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => _setZoomScale(_currentScale + 0.75),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        child: Icon(Icons.zoom_in, color: Colors.white, size: 20),
+                      ),
                     ),
                   ],
                 ),

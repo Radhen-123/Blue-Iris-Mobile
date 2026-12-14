@@ -175,6 +175,7 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     private var state: ParserState = .waitingStartHeader
     private var isHevc = false
     private var gotFrame = false
+    private var everRenderedFrame = false
     private var streamOpenedAt = Date()
     private var lastReportedW = 0
     private var lastReportedH = 0
@@ -277,7 +278,9 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         streamOpenedAt = Date()
         lastTelemetry = -1
 
-        emitEvent(["streamId": streamId, "type": "status", "status": "Connecting…"])
+        if !everRenderedFrame {
+            emitEvent(["streamId": streamId, "type": "status", "status": "Connecting…"])
+        }
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
@@ -663,6 +666,7 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         }
         if !gotFrame {
             gotFrame = true
+            everRenderedFrame = true
             emitEvent(["streamId": streamId, "type": "status", "status": "Live"])
         }
     }

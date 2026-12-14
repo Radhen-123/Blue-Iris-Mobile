@@ -5,7 +5,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/camera_info.dart';
 import '../models/site_profile.dart';
 import '../services/blue_iris_client.dart';
-import '../services/native_stream_bridge.dart';
+import '../services/live_stream_pool.dart';
 import '../services/site_store.dart';
 import '../widgets/live_camera_tile.dart';
 import 'site_form_screen.dart';
@@ -46,6 +46,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   String? _connectionError;
   bool _isCellular = false;
   bool _appActive = true;
+  bool _inSolo = false;
   bool _biometricLockEnabled = false;
   int _streamEpoch = 0;
   int _connectGeneration = 0;
@@ -75,7 +76,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     WidgetsBinding.instance.removeObserver(this);
     _keepAliveTimer?.cancel();
     _connSub?.cancel();
-    NativeStreamBridge.disposeAllStreams();
+    LiveStreamPool.instance.disposeAll();
     _client.dispose();
     WakelockPlus.disable();
     super.dispose();
@@ -86,7 +87,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       if (_appActive) {
         setState(() => _appActive = false);
-        NativeStreamBridge.disposeAllStreams();
+        LiveStreamPool.instance.disposeAll();
       }
     } else if (state == AppLifecycleState.resumed) {
       if (!_appActive) {
@@ -137,7 +138,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         _connecting = true;
         _connectionError = null;
       });
-      await NativeStreamBridge.disposeAllStreams();
+      await LiveStreamPool.instance.disposeAll();
     } else {
       setState(() {
         _connecting = true;
@@ -216,14 +217,13 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   }
 
   Future<void> _openSolo(List<CameraInfo> list, int index) async {
-    // Pause grid decoders while in Solo so Solo gets 100% full HD/4K hardware headroom
-    setState(() => _appActive = false);
-    await NativeStreamBridge.disposeAllStreams();
-    if (!mounted) return;
+    // Keep grid streams warm in LiveStreamPool so Grid <-> Full Screen is 0ms instant (no "Connecting...")!
+    setState(() => _inSolo = true);
 
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => SoloCameraScreen(
+          siteId: _activeSite.id,
           client: _client,
           cameras: list,
           initialIndex: index,
@@ -234,10 +234,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     );
 
     if (mounted) {
-      setState(() {
-        _appActive = true;
-        _streamEpoch++;
-      });
+      setState(() => _inSolo = false);
     }
   }
 
@@ -575,6 +572,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     height: 102,
                     child: LiveCameraTile(
                       key: ValueKey('list_${_activeSite.id}_${cam.id}'),
+                      siteId: _activeSite.id,
                       client: _client,
                       camera: cam,
                       quality: VideoQuality.auto,
@@ -583,6 +581,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                       isAppActive: _appActive,
                       streamEpoch: _streamEpoch,
                       showNameOverlay: false,
+                      suppressUrlUpdates: _inSolo,
                       onTap: () => _openSolo(cameras, idx),
                       onAuthExpired: _handleStreamAuthExpired,
                     ),
@@ -695,6 +694,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         final cam = cameras[idx];
         return LiveCameraTile(
           key: ValueKey('grid_${_activeSite.id}_${cam.id}'),
+          siteId: _activeSite.id,
           client: _client,
           camera: cam,
           quality: VideoQuality.auto,
@@ -702,6 +702,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           isCellular: _isCellular,
           isAppActive: _appActive,
           streamEpoch: _streamEpoch,
+          suppressUrlUpdates: _inSolo,
           onTap: () => _openSolo(cameras, idx),
           onAuthExpired: _handleStreamAuthExpired,
         );

@@ -190,6 +190,7 @@ class BlueIrisStreamPlugin(
 
         private fun runLoop() {
             var backoffMs = 800L
+            var everRenderedFrame = false
             while (!disposed.get()) {
                 restartRequested.set(false)
                 val url = currentUrl
@@ -198,8 +199,13 @@ class BlueIrisStreamPlugin(
                     continue
                 }
 
-                emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Connecting…"))
+                // Only show "Connecting..." before the first frame has ever rendered;
+                // seamless quality upgrades (Grid <-> Solo) keep the live GPU frame visible!
+                if (!everRenderedFrame) {
+                    emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Connecting…"))
+                }
                 val (gotFrame, useCompositor) = streamBinaryVideoOnce(url)
+                if (gotFrame) everRenderedFrame = true
 
                 if (disposed.get()) break
                 if (restartRequested.get()) {
@@ -209,6 +215,7 @@ class BlueIrisStreamPlugin(
 
                 if (useCompositor && currentFallbackUrl.isNotEmpty()) {
                     streamCompositorImagesLoop()
+                    everRenderedFrame = true
                     continue
                 }
 

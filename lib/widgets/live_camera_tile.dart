@@ -3,12 +3,15 @@ import 'package:flutter/material.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 import '../models/camera_info.dart';
 import '../services/blue_iris_client.dart';
-import '../services/native_stream_bridge.dart';
+import '../services/live_stream_pool.dart';
 
-/// Zero-copy GPU-rendered live camera tile.
-/// - Never crops video (uses `FittedBox(fit: BoxFit.contain)` with exact live frame dimensions).
-/// - Viewport-lazy: automatically releases hardware decoder when scrolled off-screen.
+/// Zero-copy GPU-rendered live camera tile backed by `LiveStreamPool`.
+/// - Instant Grid <-> Full Screen handoff (shares the exact same live GPU textureId — 0ms!).
+/// - Never crops video (`FittedBox(fit: BoxFit.contain)` with exact live frame dimensions).
+/// - Red border & live badges for Motion / Alert / Recording telemetry.
+/// - Viewport-lazy: releases hardware decoder when scrolled off-screen.
 class LiveCameraTile extends StatefulWidget {
+  final String siteId;
   final BlueIrisClient client;
   final CameraInfo camera;
   final VideoQuality quality;
@@ -17,11 +20,13 @@ class LiveCameraTile extends StatefulWidget {
   final bool isAppActive;
   final int streamEpoch;
   final bool showNameOverlay;
+  final bool suppressUrlUpdates;
   final VoidCallback onTap;
   final VoidCallback onAuthExpired;
 
   const LiveCameraTile({
     super.key,
+    required this.siteId,
     required this.client,
     required this.camera,
     required this.quality,
@@ -30,6 +35,7 @@ class LiveCameraTile extends StatefulWidget {
     required this.isAppActive,
     required this.streamEpoch,
     this.showNameOverlay = true,
+    this.suppressUrlUpdates = false,
     required this.onTap,
     required this.onAuthExpired,
   });
@@ -39,147 +45,101 @@ class LiveCameraTile extends StatefulWidget {
 }
 
 class _LiveCameraTileState extends State<LiveCameraTile> {
-  final String _opaqueId = 'm${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
-  NativeStreamHandle? _handle;
-  StreamSubscription<NativeStreamEvent>? _eventSub;
+  PooledCameraStream? _stream;
   Timer? _hideReleaseTimer;
-
   bool _isVisibleOnScreen = true;
-  bool _starting = false;
-  int _frameW = 0;
-  int _frameH = 0;
-  bool _isRecording = false;
-  String _statusText = 'Connecting…';
 
   @override
   void initState() {
     super.initState();
-    _isRecording = widget.camera.isRecording;
-    _frameW = widget.camera.width > 0 ? widget.camera.width : 1280;
-    _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
-
-    _eventSub = NativeStreamBridge.events.listen(_onNativeEvent);
     if (widget.isAppActive) {
-      _startOrUpdateStream();
+      _attachAndEnsureStream();
     }
   }
 
   @override
   void didUpdateWidget(covariant LiveCameraTile oldWidget) {
     super.didUpdateWidget(oldWidget);
+
     if (!widget.isAppActive) {
-      _disposeStream();
+      _detachStream();
       return;
     }
 
-    final epochOrCamChanged = oldWidget.camera.id != widget.camera.id ||
+    final targetChanged = oldWidget.siteId != widget.siteId ||
+        oldWidget.camera.id != widget.camera.id ||
         oldWidget.streamEpoch != widget.streamEpoch;
-    final needsRestart = epochOrCamChanged ||
-        oldWidget.quality != widget.quality ||
-        oldWidget.isGrid != widget.isGrid ||
-        oldWidget.isCellular != widget.isCellular ||
-        (!oldWidget.isAppActive && widget.isAppActive);
 
-    if (epochOrCamChanged) {
-      // Ensure any stale native handle (e.g. after site switch / disposeAllStreams) is cleared
-      // so we always allocate a fresh native stream rather than updating a disposed ID.
-      _disposeStream();
-      _isRecording = widget.camera.isRecording;
-      _frameW = widget.camera.width > 0 ? widget.camera.width : 1280;
-      _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
-      _statusText = 'Connecting…';
+    if (targetChanged) {
+      _detachStream();
+      if (_isVisibleOnScreen) {
+        _attachAndEnsureStream();
+      }
+      return;
     }
 
-    if (needsRestart && _isVisibleOnScreen) {
-      _startOrUpdateStream();
+    final urlSettingsChanged = oldWidget.quality != widget.quality ||
+        oldWidget.isGrid != widget.isGrid ||
+        oldWidget.isCellular != widget.isCellular ||
+        (!oldWidget.isAppActive && widget.isAppActive) ||
+        (oldWidget.suppressUrlUpdates && !widget.suppressUrlUpdates);
+
+    if (urlSettingsChanged && _isVisibleOnScreen) {
+      _attachAndEnsureStream();
     }
   }
 
   @override
   void dispose() {
     _hideReleaseTimer?.cancel();
-    _eventSub?.cancel();
-    _disposeStream();
+    _detachStream();
     super.dispose();
   }
 
-  void _onNativeEvent(NativeStreamEvent ev) {
-    final handle = _handle;
-    if (handle == null || ev.streamId != handle.streamId || !mounted) return;
-
-    switch (ev.type) {
-      case 'frameSize':
-        if (ev.width != null && ev.height != null && ev.width! >= 64 && ev.height! >= 64) {
-          if (ev.width != _frameW || ev.height != _frameH) {
-            setState(() {
-              _frameW = ev.width!;
-              _frameH = ev.height!;
-            });
-          }
-        }
-      case 'telemetry':
-        if (ev.isRecording != null && ev.isRecording != _isRecording) {
-          setState(() => _isRecording = ev.isRecording!);
-        }
-      case 'status':
-        if (ev.statusText != null && ev.statusText != _statusText) {
-          setState(() => _statusText = ev.statusText!);
-        }
-      case 'authExpired':
-        widget.onAuthExpired();
-    }
+  void _onStreamChanged() {
+    if (mounted) setState(() {});
   }
 
-  Future<void> _startOrUpdateStream() async {
+  void _attachAndEnsureStream() {
     if (!mounted || !widget.isAppActive || !_isVisibleOnScreen || !widget.client.isAuthenticated) {
       return;
     }
 
+    if (_stream == null || _stream!.isDisposed) {
+      final acquired = LiveStreamPool.instance.acquire(
+        siteId: widget.siteId,
+        camera: widget.camera,
+        onAuthExpired: widget.onAuthExpired,
+      );
+      _stream = acquired;
+      acquired.addListener(_onStreamChanged);
+    }
+
+    if (widget.suppressUrlUpdates) return;
+
+    final stream = _stream!;
     final url = widget.client.buildRealtimeVideoUrl(
       widget.camera,
       quality: widget.quality,
-      opaqueId: _opaqueId,
+      opaqueId: stream.opaqueId,
       isGrid: widget.isGrid,
       isCellular: widget.isCellular,
     );
     final fallbackUrl = widget.client.buildCompositorImageUrl(widget.camera);
 
-    if (_handle != null) {
-      await NativeStreamBridge.updateStream(
-        streamId: _handle!.streamId,
-        url: url,
-        fallbackImageUrl: fallbackUrl,
-      );
-      return;
-    }
-
-    if (_starting) return;
-    _starting = true;
-    try {
-      final created = await NativeStreamBridge.createStream(
-        url: url,
-        fallbackImageUrl: fallbackUrl,
-        width: _frameW.clamp(320, 1280),
-        height: _frameH.clamp(180, 720),
-        userAgent: BlueIrisClient.browserUserAgent,
-      );
-      if (!mounted || !widget.isAppActive || !_isVisibleOnScreen) {
-        if (created != null) {
-          NativeStreamBridge.disposeStream(created.streamId);
-        }
-        return;
-      }
-      setState(() => _handle = created);
-    } finally {
-      _starting = false;
-    }
+    stream.ensureStream(
+      url: url,
+      fallbackImageUrl: fallbackUrl,
+      onAuthExpired: widget.onAuthExpired,
+    );
   }
 
-  void _disposeStream() {
-    final h = _handle;
-    _handle = null;
-    if (h != null) {
-      NativeStreamBridge.disposeStream(h.streamId);
+  void _detachStream() {
+    final s = _stream;
+    _stream = null;
+    if (s != null) {
+      s.removeListener(_onStreamChanged);
+      LiveStreamPool.instance.release(s);
     }
   }
 
@@ -190,13 +150,13 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
 
     _hideReleaseTimer?.cancel();
     if (visibleNow) {
-      _startOrUpdateStream();
-    } else {
-      // Release hardware decoder quickly after scrolling off-screen to preserve SoC budget & battery
+      _attachAndEnsureStream();
+    } else if (!widget.suppressUrlUpdates) {
+      // Release hardware decoder when scrolled off-screen to preserve SoC budget & battery
       _hideReleaseTimer = Timer(const Duration(milliseconds: 450), () {
-        if (!_isVisibleOnScreen && mounted) {
-          _disposeStream();
-          setState(() => _statusText = 'Paused');
+        if (!_isVisibleOnScreen && !widget.suppressUrlUpdates && mounted) {
+          _detachStream();
+          setState(() {});
         }
       });
     }
@@ -205,8 +165,31 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final stream = _stream;
+    final handle = stream?.handle;
+    final frameW = stream?.frameWidth ?? (widget.camera.width > 0 ? widget.camera.width : 1280);
+    final frameH = stream?.frameHeight ?? (widget.camera.height > 0 ? widget.camera.height : 720);
+    final statusText = stream?.statusText ?? (_isVisibleOnScreen ? 'Connecting…' : 'Paused');
+    final isRecording = stream?.isRecording ?? widget.camera.isRecording;
+    final isMotion = stream?.isMotion ?? false;
+    final isTriggered = stream?.isTriggered ?? false;
+
+    final hasMotionAlert = isMotion || isTriggered;
+    final Color borderColor;
+    final double borderWidth;
+    if (hasMotionAlert) {
+      borderColor = const Color(0xFFEF4444); // Bright Red on Motion / Alert
+      borderWidth = 2.5;
+    } else if (isRecording) {
+      borderColor = const Color(0xFFDC2626); // Crisp Red on Recording
+      borderWidth = 1.8;
+    } else {
+      borderColor = isDark ? const Color(0xFF1E2430) : const Color(0xFFD1D5DB);
+      borderWidth = 1.0;
+    }
+
     return VisibilityDetector(
-      key: ValueKey('vis_${widget.key ?? widget.camera.id}_${widget.isGrid}_${widget.streamEpoch}'),
+      key: ValueKey('vis_${widget.siteId}_${widget.camera.id}_${widget.isGrid}_${widget.streamEpoch}'),
       onVisibilityChanged: _onVisibilityChanged,
       child: GestureDetector(
         onTap: widget.onTap,
@@ -214,31 +197,28 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
           decoration: BoxDecoration(
             color: const Color(0xFF050608),
             borderRadius: BorderRadius.circular(6),
-            border: Border.all(
-              color: isDark ? const Color(0xFF1E2430) : const Color(0xFFD1D5DB),
-              width: 1,
-            ),
+            border: Border.all(color: borderColor, width: borderWidth),
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(
             fit: StackFit.expand,
             children: [
               // Zero-copy native hardware GPU texture — NEVER cropped (BoxFit.contain)
-              if (_handle != null)
+              if (handle != null)
                 FittedBox(
                   fit: BoxFit.contain,
                   child: SizedBox(
-                    width: _frameW.toDouble(),
-                    height: _frameH.toDouble(),
+                    width: frameW.toDouble(),
+                    height: frameH.toDouble(),
                     child: Texture(
-                      textureId: _handle!.textureId,
+                      textureId: handle.textureId,
                       filterQuality: FilterQuality.medium,
                     ),
                   ),
                 ),
 
-              // Subtle connecting indicator until first frame renders
-              if (_statusText != 'Live')
+              // Subtle connecting indicator ONLY until first frame renders
+              if (statusText != 'Live')
                 Center(
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -259,7 +239,7 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                         ),
                         const SizedBox(width: 7),
                         Text(
-                          _statusText,
+                          statusText,
                           style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 11),
                         ),
                       ],
@@ -267,12 +247,24 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                   ),
                 ),
 
-              // Top-left subtle REC pill only
-              if (_isRecording)
+              // Top-left REC pill
+              if (isRecording)
                 Positioned(
                   top: 6,
                   left: 6,
-                  child: _pill('● REC', const Color(0xCC450A0A), const Color(0xFFEF4444)),
+                  child: _pill('● REC', const Color(0xD97F1D1D), const Color(0xFFEF4444)),
+                ),
+
+              // Top-right MOTION / ALERT pill
+              if (hasMotionAlert)
+                Positioned(
+                  top: 6,
+                  right: 6,
+                  child: _pill(
+                    isTriggered ? 'ALERT' : 'MOTION',
+                    const Color(0xE6B91C1C),
+                    const Color(0xFFFCA5A5),
+                  ),
                 ),
 
               // Bottom-left sleek camera name pill (hidden in List View where details appear on the right)
@@ -297,9 +289,11 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                             height: 6,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: _statusText == 'Live'
-                                  ? const Color(0xFF10B981)
-                                  : const Color(0xFFEAB308),
+                              color: hasMotionAlert
+                                  ? const Color(0xFFEF4444)
+                                  : statusText == 'Live'
+                                      ? const Color(0xFF10B981)
+                                      : const Color(0xFFEAB308),
                             ),
                           ),
                           const SizedBox(width: 5),
@@ -333,7 +327,7 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: border.withValues(alpha: 0.75), width: 0.8),
+        border: Border.all(color: border.withValues(alpha: 0.85), width: 0.8),
       ),
       child: Text(
         text,
@@ -342,4 +336,3 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
     );
   }
 }
-
