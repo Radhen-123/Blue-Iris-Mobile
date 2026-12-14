@@ -42,7 +42,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   late LiveViewMode _viewMode;
 
   List<CameraInfo> _cameras = const [];
-  Map<String, AiAlertInfo> _aiAlerts = const {};
   bool _connecting = true;
   String? _connectionError;
   bool _isCellular = false;
@@ -51,7 +50,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   int _streamEpoch = 0;
 
   Timer? _keepAliveTimer;
-  Timer? _aiPollTimer;
   StreamSubscription<List<ConnectivityResult>>? _connSub;
 
   @override
@@ -69,14 +67,12 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     _connectActiveSite();
 
     _keepAliveTimer = Timer.periodic(const Duration(seconds: 38), (_) => _runKeepAlive());
-    _aiPollTimer = Timer.periodic(const Duration(seconds: 7), (_) => _pollAiAlerts());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _keepAliveTimer?.cancel();
-    _aiPollTimer?.cancel();
     _connSub?.cancel();
     NativeStreamBridge.disposeAllStreams();
     _client.dispose();
@@ -168,7 +164,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       _connectionError = cams.isEmpty ? 'Connected, but no cameras were returned.' : null;
       _streamEpoch++;
     });
-    _pollAiAlerts();
   }
 
   Future<void> _runKeepAlive() async {
@@ -184,12 +179,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         });
       }
     }
-  }
-
-  Future<void> _pollAiAlerts() async {
-    if (!_appActive || !_client.isAuthenticated || _cameras.isEmpty) return;
-    final alerts = await _client.getRecentAiDetections();
-    if (mounted) setState(() => _aiAlerts = alerts);
   }
 
   void _handleStreamAuthExpired() {
@@ -515,13 +504,8 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       );
     }
 
-    // Landscape: Edge-to-edge zero-waste wall filling the entire screen cleanly
-    if (isLandscape) {
-      return _buildLandscapeWall(cameras);
-    }
-
-    // Portrait List View: crisp full-width native-aspect cards (never crops video!)
-    if (_viewMode == LiveViewMode.list) {
+    // List View: clean full-width single-column cards (never crops video!)
+    if (_viewMode == LiveViewMode.list && !isLandscape) {
       return ListView.separated(
         padding: const EdgeInsets.all(6),
         itemCount: cameras.length,
@@ -538,7 +522,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
               isCellular: _isCellular,
               isAppActive: _appActive,
               streamEpoch: _streamEpoch,
-              aiAlert: _aiAlerts[cam.id],
               onTap: () => _openSolo(cameras, idx),
               onAuthExpired: _handleStreamAuthExpired,
             ),
@@ -547,119 +530,17 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       );
     }
 
-    // Portrait Grid View (Default): smart 2-column rows where panoramic cameras span full width cleanly
-    return _buildPortraitSmartGrid(cameras);
-  }
-
-  Widget _buildPortraitSmartGrid(List<CameraInfo> cameras) {
-    final rows = <List<(int index, CameraInfo cam)>>[];
-    var pending = <(int, CameraInfo)>[];
-
-    for (int i = 0; i < cameras.length; i++) {
-      final cam = cameras[i];
-      if (cam.isPanoramic) {
-        if (pending.isNotEmpty) {
-          rows.add(pending);
-          pending = [];
-        }
-        rows.add([(i, cam)]);
-      } else {
-        pending.add((i, cam));
-        if (pending.length == 2) {
-          rows.add(pending);
-          pending = [];
-        }
-      }
-    }
-    if (pending.isNotEmpty) rows.add(pending);
-
-    return ListView.separated(
-      padding: const EdgeInsets.all(4),
-      itemCount: rows.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 4),
-      itemBuilder: (context, rIdx) {
-        final row = rows[rIdx];
-        if (row.length == 1) {
-          final (camIdx, cam) = row[0];
-          return AspectRatio(
-            aspectRatio: cam.nativeAspectRatio,
-            child: LiveCameraTile(
-              client: _client,
-              camera: cam,
-              quality: VideoQuality.auto,
-              isGrid: true,
-              isCellular: _isCellular,
-              isAppActive: _appActive,
-              streamEpoch: _streamEpoch,
-              aiAlert: _aiAlerts[cam.id],
-              onTap: () => _openSolo(cameras, camIdx),
-              onAuthExpired: _handleStreamAuthExpired,
-            ),
-          );
-        }
-
-        final (idxA, camA) = row[0];
-        final (idxB, camB) = row[1];
-        // Height-matched proportional row width so neither tile wastes vertical space or crops
-        final flexA = (camA.nativeAspectRatio * 100).round().clamp(50, 220);
-        final flexB = (camB.nativeAspectRatio * 100).round().clamp(50, 220);
-        final rowAspect = camA.nativeAspectRatio + camB.nativeAspectRatio;
-
-        return AspectRatio(
-          aspectRatio: rowAspect,
-          child: Row(
-            children: [
-              Expanded(
-                flex: flexA,
-                child: LiveCameraTile(
-                  client: _client,
-                  camera: camA,
-                  quality: VideoQuality.auto,
-                  isGrid: true,
-                  isCellular: _isCellular,
-                  isAppActive: _appActive,
-                  streamEpoch: _streamEpoch,
-                  aiAlert: _aiAlerts[camA.id],
-                  onTap: () => _openSolo(cameras, idxA),
-                  onAuthExpired: _handleStreamAuthExpired,
-                ),
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: flexB,
-                child: LiveCameraTile(
-                  client: _client,
-                  camera: camB,
-                  quality: VideoQuality.auto,
-                  isGrid: true,
-                  isCellular: _isCellular,
-                  isAppActive: _appActive,
-                  streamEpoch: _streamEpoch,
-                  aiAlert: _aiAlerts[camB.id],
-                  onTap: () => _openSolo(cameras, idxB),
-                  onAuthExpired: _handleStreamAuthExpired,
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildLandscapeWall(List<CameraInfo> cameras) {
-    final cols = cameras.length <= 1
-        ? 1
-        : cameras.length <= 4
-            ? 2
-            : 3;
+    // Simple Uniform Grid View (2 columns in Portrait, 2-3 columns in Landscape; BoxFit.contain never crops video!)
+    final cols = isLandscape
+        ? (cameras.length <= 1 ? 1 : cameras.length <= 4 ? 2 : 3)
+        : 2;
 
     return GridView.builder(
-      padding: const EdgeInsets.all(2),
+      padding: EdgeInsets.all(isLandscape ? 2 : 4),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: cols,
-        mainAxisSpacing: 2,
-        crossAxisSpacing: 2,
+        mainAxisSpacing: isLandscape ? 2 : 4,
+        crossAxisSpacing: isLandscape ? 2 : 4,
         childAspectRatio: 16.0 / 9.0,
       ),
       itemCount: cameras.length,
@@ -673,7 +554,6 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           isCellular: _isCellular,
           isAppActive: _appActive,
           streamEpoch: _streamEpoch,
-          aiAlert: _aiAlerts[cam.id],
           onTap: () => _openSolo(cameras, idx),
           onAuthExpired: _handleStreamAuthExpired,
         );

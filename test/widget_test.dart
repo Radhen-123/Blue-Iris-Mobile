@@ -27,3 +27,4 @@ void main() {
     expect(parsed.label, 'Person 88%');
   });
 }
+

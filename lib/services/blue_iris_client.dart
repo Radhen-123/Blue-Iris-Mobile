@@ -178,16 +178,8 @@ class BlueIrisClient {
         final id = (item['optionValue'] as String?) ?? '';
         var name = (item['optionDisplay'] as String?) ?? '';
 
-        if (id.isEmpty || id == 'index') continue;
-        final isCycle = id.startsWith('@');
-        if (!isCycle) {
-          if (name.startsWith('+')) continue;
-          if (item['group'] is List) continue;
-        } else {
-          final clean = name.replaceFirst(RegExp(r'^[@+\s]+'), '');
-          name = clean.isEmpty ? 'Cycle: ${id.substring(1)}' : clean;
-        }
-
+        if (id.isEmpty || id == 'index' || id.startsWith('@') || name.startsWith('+')) continue;
+        if (item['group'] is List) continue;
         if (item['isEnabled'] == false) continue;
 
         final online = item['isOnline'] == true;
@@ -200,10 +192,10 @@ class BlueIrisClient {
         list.add(CameraInfo(
           id: id,
           name: name.isEmpty ? id : name,
-          isOnline: online || isCycle,
+          isOnline: online,
           isNoSignal: noSignal,
           isRecording: recording,
-          isPtzSupported: ptz && !isCycle,
+          isPtzSupported: ptz,
           width: width,
           height: height,
         ));

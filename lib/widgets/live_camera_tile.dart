@@ -16,7 +16,6 @@ class LiveCameraTile extends StatefulWidget {
   final bool isCellular;
   final bool isAppActive;
   final int streamEpoch;
-  final AiAlertInfo? aiAlert;
   final VoidCallback onTap;
   final VoidCallback onAuthExpired;
 
@@ -29,7 +28,6 @@ class LiveCameraTile extends StatefulWidget {
     required this.isCellular,
     required this.isAppActive,
     required this.streamEpoch,
-    this.aiAlert,
     required this.onTap,
     required this.onAuthExpired,
   });
@@ -49,8 +47,6 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
   int _frameW = 0;
   int _frameH = 0;
   bool _isRecording = false;
-  bool _isMotion = false;
-  bool _isTriggered = false;
   String _statusText = 'Connecting…';
 
   @override
@@ -109,11 +105,9 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
           }
         }
       case 'telemetry':
-        setState(() {
-          _isRecording = ev.isRecording ?? _isRecording;
-          _isMotion = ev.isMotion ?? false;
-          _isTriggered = ev.isTriggered ?? false;
-        });
+        if (ev.isRecording != null && ev.isRecording != _isRecording) {
+          setState(() => _isRecording = ev.isRecording!);
+        }
       case 'status':
         if (ev.statusText != null && ev.statusText != _statusText) {
           setState(() => _statusText = ev.statusText!);
@@ -197,15 +191,6 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
 
   @override
   Widget build(BuildContext context) {
-    final hasAlert = widget.aiAlert != null || _isTriggered || _isMotion;
-    final borderColor = widget.aiAlert != null
-        ? const Color(0xFFF59E0B)
-        : _isTriggered
-            ? const Color(0xFFEF4444)
-            : _isMotion
-                ? const Color(0xFF38BDF8)
-                : const Color(0xFF1E2430);
-
     return VisibilityDetector(
       key: ValueKey('vis_${widget.camera.id}_${widget.isGrid}'),
       onVisibilityChanged: _onVisibilityChanged,
@@ -215,7 +200,7 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
           decoration: BoxDecoration(
             color: const Color(0xFF050608),
             borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: borderColor, width: hasAlert ? 1.5 : 1),
+            border: Border.all(color: const Color(0xFF1E2430), width: 1),
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(
@@ -265,28 +250,13 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                   ),
                 ),
 
-              // Top-left compact telemetry pills
-              Positioned(
-                top: 6,
-                left: 6,
-                right: 6,
-                child: Wrap(
-                  spacing: 4,
-                  runSpacing: 4,
-                  children: [
-                    if (widget.camera.isCycleStream)
-                      _pill('⟳ Cycle', const Color(0xCC0F172A), const Color(0xFF38BDF8)),
-                    if (_isRecording && !widget.camera.isCycleStream)
-                      _pill('● REC', const Color(0xCC450A0A), const Color(0xFFEF4444)),
-                    if (widget.aiAlert != null)
-                      _pill(widget.aiAlert!.label, const Color(0xD992400E), const Color(0xFFF59E0B))
-                    else if (_isTriggered)
-                      _pill('Alert', const Color(0xD9991B1B), const Color(0xFFEF4444))
-                    else if (_isMotion)
-                      _pill('Motion', const Color(0xCC0369A1), const Color(0xFF38BDF8)),
-                  ],
+              // Top-left subtle REC pill only
+              if (_isRecording)
+                Positioned(
+                  top: 6,
+                  left: 6,
+                  child: _pill('● REC', const Color(0xCC450A0A), const Color(0xFFEF4444)),
                 ),
-              ),
 
               // Bottom-left sleek camera name pill
               Positioned(
