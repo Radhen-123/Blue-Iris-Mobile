@@ -338,14 +338,16 @@ class BlueIrisClient {
   Future<Map<String, dynamic>> _postJson(Map<String, dynamic> body) async {
     final uri = Uri.parse('$_baseUrl/json');
     final req = await _http.postUrl(uri).timeout(const Duration(seconds: 6));
+    final payloadBytes = utf8.encode(jsonEncode(body));
     req.followRedirects = false;
     req.headers.set(HttpHeaders.userAgentHeader, browserUserAgent);
     req.headers.set(HttpHeaders.acceptHeader, 'application/json, text/javascript, text/plain, */*; q=0.01');
     req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
     req.headers.set('X-Requested-With', 'XMLHttpRequest');
     req.headers.contentType = ContentType.json;
+    req.contentLength = payloadBytes.length;
 
-    req.add(utf8.encode(jsonEncode(body)));
+    req.add(payloadBytes);
     final resp = await req.close().timeout(const Duration(seconds: 7));
     final text = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
     if (text.isEmpty) {
