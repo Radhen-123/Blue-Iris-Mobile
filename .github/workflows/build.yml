@@ -80,3 +80,4 @@ jobs:
         with:
           name: signal-direct-ios-app
           path: build/ios/iphoneos/Runner.app
+

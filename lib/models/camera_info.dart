@@ -143,3 +143,4 @@ class AiMemoParser {
 
   static String _fmt(String name, String conf) => conf.endsWith('%') ? '$name $conf' : name;
 }
+

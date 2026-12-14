@@ -681,3 +681,4 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     );
   }
 }
+

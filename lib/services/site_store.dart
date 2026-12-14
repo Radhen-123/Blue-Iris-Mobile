@@ -76,3 +76,4 @@ class SiteStore {
     await prefs.setBool(_keyBiometricLock, enabled);
   }
 }
+

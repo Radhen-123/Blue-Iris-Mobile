@@ -186,3 +186,4 @@ class _BootstrapGateState extends State<_BootstrapGate> {
     );
   }
 }
+

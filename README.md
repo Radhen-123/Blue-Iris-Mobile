@@ -35,3 +35,4 @@ flutter pub get
 flutter run --release
 ```
 *(Note: `flutter create` only adds missing platform wrapper files like `Runner.xcodeproj` and `gradlew` without overwriting our custom `BlueIrisStreamPlugin.swift` and `BlueIrisStreamPlugin.kt`.)*
+

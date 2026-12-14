@@ -354,3 +354,4 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
     );
   }
 }
+

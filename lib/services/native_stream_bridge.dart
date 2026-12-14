@@ -120,3 +120,4 @@ class NativeStreamBridge {
     } catch (_) {}
   }
 }
+

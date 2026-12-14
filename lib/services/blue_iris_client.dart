@@ -388,3 +388,4 @@ class BlueIrisClient {
     _http.close(force: true);
   }
 }
+
