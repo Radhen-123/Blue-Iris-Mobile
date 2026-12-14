@@ -1,5 +1,6 @@
 import Foundation
 import Flutter
+import AVFoundation
 import VideoToolbox
 import CoreMedia
 import CoreVideo
@@ -42,6 +43,8 @@ final class BlueIrisStreamPlugin: NSObject, FlutterStreamHandler {
     private let lock = NSLock()
     private var nextStreamId: Int = 1
     private var streams: [Int: NativeVideoToolboxStream] = [:]
+    private let audioPlayer = NativeAudioListenPlayer()
+    private let talkbackStreamer = NativePushToTalkStreamer()
     private var eventSink: FlutterEventSink?
 
     init(textureRegistry: FlutterTextureRegistry, messenger: FlutterBinaryMessenger) {
@@ -127,12 +130,42 @@ final class BlueIrisStreamPlugin: NSObject, FlutterStreamHandler {
             disposeAll()
             result(nil)
 
+        case "startAudioListen":
+            let url = args?["url"] as? String ?? ""
+            let userAgent = args?["userAgent"] as? String ?? "Mozilla/5.0"
+            audioPlayer.start(urlString: url, userAgent: userAgent)
+            result(true)
+
+        case "stopAudioListen":
+            audioPlayer.stop()
+            result(nil)
+
+        case "startTalkback":
+            let url = args?["url"] as? String ?? ""
+            let userAgent = args?["userAgent"] as? String ?? "Mozilla/5.0"
+            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    if !granted {
+                        result("denied")
+                    } else {
+                        let ok = self?.talkbackStreamer.start(urlString: url, userAgent: userAgent) ?? false
+                        result(ok ? "ok" : "error")
+                    }
+                }
+            }
+
+        case "stopTalkback":
+            talkbackStreamer.stop()
+            result(nil)
+
         default:
             result(FlutterMethodNotImplemented)
         }
     }
 
     func disposeAll() {
+        audioPlayer.stop()
+        talkbackStreamer.stop()
         lock.lock()
         let all = Array(streams.values)
         streams.removeAll()
@@ -761,5 +794,398 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         let b2 = UInt32(data[data.index(i0, offsetBy: 2)])
         let b3 = UInt32(data[data.index(i0, offsetBy: 3)])
         return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+/// Native low-latency iOS Live Audio Player for Blue Iris `GET /audio/{cam}`.
+/// Parses RIFF/WAVE header (16-bit PCM, G.711 u-law, or G.711 A-law) and schedules buffers on AVAudioPlayerNode.
+private final class NativeAudioListenPlayer: NSObject, URLSessionDataDelegate {
+    private let queue = DispatchQueue(label: "com.signaldirect.audio.listen", qos: .userInteractive)
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var outFormat: AVAudioFormat?
+
+    private var rxBuffer = Data()
+    private var headerParsed = false
+    private var audioFormatTag: UInt16 = 1
+    private var channels: UInt32 = 1
+    private var sampleRate: Double = 8000
+    private var bitsPerSample: UInt16 = 16
+    private var stopped = true
+
+    func start(urlString: String, userAgent: String) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.stopLocked()
+            guard let url = URL(string: urlString) else { return }
+
+            self.stopped = false
+            self.headerParsed = false
+            self.rxBuffer.removeAll(keepingCapacity: true)
+            self.audioFormatTag = 1
+            self.channels = 1
+            self.sampleRate = 8000
+            self.bitsPerSample = 16
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 10
+            cfg.timeoutIntervalForResource = 0
+            cfg.httpAdditionalHeaders = [
+                "User-Agent": userAgent,
+                "Accept": "*/*",
+                "Connection": "close"
+            ]
+            let opQ = OperationQueue()
+            opQ.underlyingQueue = self.queue
+            opQ.maxConcurrentOperationCount = 1
+
+            let s = URLSession(configuration: cfg, delegate: self, delegateQueue: opQ)
+            self.session = s
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let t = s.dataTask(with: req)
+            self.task = t
+            t.resume()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        stopped = true
+        task?.cancel()
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        playerNode?.stop()
+        engine?.stop()
+        playerNode = nil
+        engine = nil
+        outFormat = nil
+        rxBuffer.removeAll(keepingCapacity: false)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !stopped, dataTask == self.task else { return }
+        rxBuffer.append(data)
+
+        if !headerParsed {
+            if !tryParseWavHeader() { return }
+            setupAudioEngine()
+        }
+
+        let bytesPerFrame = max(1, Int(channels) * (audioFormatTag == 1 && bitsPerSample == 16 ? 2 : 1))
+        let usable = (rxBuffer.count / bytesPerFrame) * bytesPerFrame
+        guard usable >= 160 else { return }
+
+        let chunk = rxBuffer.prefix(usable)
+        rxBuffer.removeFirst(usable)
+        enqueueSamples(chunk)
+    }
+
+    private func tryParseWavHeader() -> Bool {
+        if rxBuffer.count < 12 { return false }
+        let bytes = [UInt8](rxBuffer)
+        // Check RIFF
+        if !(bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46) {
+            headerParsed = true
+            return true
+        }
+        var off = 12
+        while off + 8 <= bytes.count {
+            let id = String(bytes: bytes[off..<(off + 4)], encoding: .ascii) ?? ""
+            let sz = Int(readUInt32LE(bytes, off + 4))
+            off += 8
+            if id == "fmt " {
+                if off + 16 > bytes.count { return false }
+                audioFormatTag = readUInt16LE(bytes, off)
+                channels = UInt32(max(1, min(2, Int(readUInt16LE(bytes, off + 2)))))
+                sampleRate = Double(max(8000, min(48000, Int(readUInt32LE(bytes, off + 4)))))
+                bitsPerSample = readUInt16LE(bytes, off + 14)
+                if off + sz > bytes.count { return false }
+                off += sz
+            } else if id == "data" {
+                rxBuffer.removeFirst(off)
+                headerParsed = true
+                return true
+            } else {
+                if off + sz > bytes.count { return false }
+                off += sz
+            }
+        }
+        return false
+    }
+
+    private func setupAudioEngine() {
+        do {
+            let avSession = AVAudioSession.sharedInstance()
+            try avSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            try avSession.setActive(true)
+        } catch {}
+
+        let eng = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        guard let fmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: channels,
+            interleaved: false
+        ) else { return }
+
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: fmt)
+        do {
+            try eng.start()
+            node.play()
+            self.engine = eng
+            self.playerNode = node
+            self.outFormat = fmt
+        } catch {}
+    }
+
+    private func enqueueSamples(_ chunk: Data) {
+        guard let node = playerNode, let fmt = outFormat else { return }
+        let ch = Int(channels)
+        let is16BitPcm = (audioFormatTag == 1 && bitsPerSample == 16)
+        let frameCount = is16BitPcm ? (chunk.count / (2 * ch)) : (chunk.count / ch)
+        guard frameCount > 0,
+              let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frameCount)),
+              let chData = pcmBuf.floatChannelData else { return }
+        pcmBuf.frameLength = AVAudioFrameCount(frameCount)
+
+        chunk.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: UInt8.self)
+            for f in 0..<frameCount {
+                for c in 0..<ch {
+                    let sampleIdx = f * ch + c
+                    let v: Float
+                    if audioFormatTag == 7 {
+                        v = Float(ulawToInt16(ptr[sampleIdx])) / 32768.0
+                    } else if audioFormatTag == 6 {
+                        v = Float(alawToInt16(ptr[sampleIdx])) / 32768.0
+                    } else if bitsPerSample == 8 {
+                        v = (Float(ptr[sampleIdx]) - 128.0) / 128.0
+                    } else {
+                        let lo = Int16(ptr[sampleIdx * 2])
+                        let hi = Int16(ptr[sampleIdx * 2 + 1])
+                        let s = Int16(bitPattern: UInt16(bitPattern: lo) & 0xFF | (UInt16(bitPattern: hi) << 8))
+                        v = Float(s) / 32768.0
+                    }
+                    chData[c][f] = v
+                }
+            }
+        }
+        node.scheduleBuffer(pcmBuf, completionHandler: nil)
+    }
+
+    private func ulawToInt16(_ uVal: UInt8) -> Int16 {
+        let inv = Int(~uVal) & 0xFF
+        let sign = inv & 0x80
+        let exponent = (inv >> 4) & 0x07
+        let mantissa = inv & 0x0F
+        var sample = ((mantissa << 3) + 0x84) << exponent
+        sample -= 0x84
+        return Int16(clamping: sign != 0 ? -sample : sample)
+    }
+
+    private func alawToInt16(_ aVal: UInt8) -> Int16 {
+        let v = Int(aVal ^ 0x55) & 0xFF
+        var t = (v & 0x0F) << 4
+        let seg = (v & 0x70) >> 4
+        if seg == 0 { t += 8 }
+        else if seg == 1 { t += 0x108 }
+        else { t = (t + 0x108) << (seg - 1) }
+        return Int16(clamping: (v & 0x80) != 0 ? t : -t)
+    }
+
+    private func readUInt16LE(_ b: [UInt8], _ o: Int) -> UInt16 {
+        UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
+    }
+
+    private func readUInt32LE(_ b: [UInt8], _ o: Int) -> UInt32 {
+        UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+    }
+}
+
+/// Native iOS Push-to-Talk Microphone Streamer for Blue Iris `POST /audio/{cam}`.
+/// Captures hardware-echo-cancelled mic audio, converts to 8kHz 16-bit mono PCM, and streams via HTTP POST.
+private final class NativePushToTalkStreamer: NSObject, URLSessionTaskDelegate {
+    private let queue = DispatchQueue(label: "com.signaldirect.audio.talk", qos: .userInteractive)
+    private var engine: AVAudioEngine?
+    private var session: URLSession?
+    private var uploadTask: URLSessionUploadTask?
+    private var outputStream: OutputStream?
+    private var active = false
+
+    func start(urlString: String, userAgent: String) -> Bool {
+        stop()
+        guard let url = URL(string: urlString) else { return false }
+
+        do {
+            let avSession = AVAudioSession.sharedInstance()
+            try avSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            try avSession.setActive(true)
+        } catch {
+            return false
+        }
+
+        var inStream: InputStream?
+        var outStream: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 8192, inputStream: &inStream, outputStream: &outStream)
+        guard let boundIn = inStream, let boundOut = outStream else { return false }
+        boundOut.open()
+        self.outputStream = boundOut
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 0
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.session = s
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("audio/x-wav", forHTTPHeaderField: "Content-Type")
+        req.httpBodyStream = boundIn
+
+        let task = s.uploadTask(withStreamedRequest: req)
+        self.uploadTask = task
+        task.resume()
+
+        let eng = AVAudioEngine()
+        let inputNode = eng.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 8000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            stop()
+            return false
+        }
+
+        active = true
+        // Write standard 44-byte RIFF/WAVE header (8kHz 16-bit mono PCM) on the writer queue
+        let header = buildWavHeader(sampleRate: 8000, channels: 1, bitsPerSample: 16)
+        queue.async { [weak self] in
+            self?.writeBytes(header)
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            guard let self = self, self.active else { return }
+            let ratio = 8000.0 / hwFormat.sampleRate
+            let outFrames = AVAudioFrameCount(max(64, Int(Double(buffer.frameLength) * ratio) + 16))
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
+
+            var consumed = false
+            var err: NSError?
+            converter.convert(to: outBuf, error: &err) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+
+            let byteCount = Int(outBuf.frameLength) * 2
+            if byteCount > 0, let int16Ptr = outBuf.int16ChannelData {
+                let data = Data(bytes: int16Ptr[0], count: byteCount)
+                self.queue.async { [weak self] in
+                    self?.writeBytes(data)
+                }
+            }
+        }
+
+        do {
+            try eng.start()
+            self.engine = eng
+            return true
+        } catch {
+            stop()
+            return false
+        }
+    }
+
+    func stop() {
+        active = false
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        queue.async { [weak self] in
+            self?.outputStream?.close()
+            self?.outputStream = nil
+            self?.uploadTask?.cancel()
+            self?.uploadTask = nil
+            self?.session?.invalidateAndCancel()
+            self?.session = nil
+        }
+    }
+
+    private func writeBytes(_ data: Data) {
+        guard active, let out = outputStream, out.hasSpaceAvailable else { return }
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                _ = out.write(base, maxLength: data.count)
+            }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    private func buildWavHeader(sampleRate: UInt32, channels: UInt16, bitsPerSample: UInt16) -> Data {
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample) / 8
+        let blockAlign = channels * bitsPerSample / 8
+        var d = Data(capacity: 44)
+        d.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
+        appendLE(&d, UInt32(0x7FFFFFFF))
+        d.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // WAVE
+        d.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // fmt
+        appendLE(&d, UInt32(16))
+        appendLE(&d, UInt16(1))
+        appendLE(&d, channels)
+        appendLE(&d, sampleRate)
+        appendLE(&d, byteRate)
+        appendLE(&d, blockAlign)
+        appendLE(&d, bitsPerSample)
+        d.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // data
+        appendLE(&d, UInt32(0x7FFFFFD8))
+        return d
+    }
+
+    private func appendLE<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
     }
 }

@@ -3,9 +3,14 @@ package com.signaldirect.signal_direct_mobile
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -40,7 +45,8 @@ import javax.net.ssl.X509TrustManager
  */
 class BlueIrisStreamPlugin(
     private val textureRegistry: TextureRegistry,
-    messenger: BinaryMessenger
+    messenger: BinaryMessenger,
+    private val requestMicPermission: ((Boolean) -> Unit) -> Unit
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     private val methodChannel = MethodChannel(messenger, "signal_direct/video_stream")
@@ -48,6 +54,8 @@ class BlueIrisStreamPlugin(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val nextId = AtomicInteger(1)
     private val streams = ConcurrentHashMap<Int, NativeHardwareStream>()
+    private val audioPlayer = LiveAudioPlayer()
+    private val talkbackStreamer = PushToTalkStreamer()
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
@@ -112,11 +120,39 @@ class BlueIrisStreamPlugin(
                 disposeAll()
                 result.success(null)
             }
+            "startAudioListen" -> {
+                val url = call.argument<String>("url") ?: ""
+                val userAgent = call.argument<String>("userAgent") ?: "Mozilla/5.0"
+                audioPlayer.start(url, userAgent)
+                result.success(true)
+            }
+            "stopAudioListen" -> {
+                audioPlayer.stop()
+                result.success(null)
+            }
+            "startTalkback" -> {
+                val url = call.argument<String>("url") ?: ""
+                val userAgent = call.argument<String>("userAgent") ?: "Mozilla/5.0"
+                requestMicPermission { granted ->
+                    if (!granted) {
+                        result.success("denied")
+                    } else {
+                        val started = talkbackStreamer.start(url, userAgent)
+                        result.success(if (started) "ok" else "error")
+                    }
+                }
+            }
+            "stopTalkback" -> {
+                talkbackStreamer.stop()
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
 
     fun disposeAll() {
+        audioPlayer.stop()
+        talkbackStreamer.stop()
         val all = streams.values.toList()
         streams.clear()
         for (s in all) s.dispose()
@@ -279,6 +315,8 @@ class BlueIrisStreamPlugin(
                 val bufferInfo = MediaCodec.BufferInfo()
                 val openedAt = System.currentTimeMillis()
                 var lastTelemetry = -1
+                var sawConfigNal = false
+                val isHevcStream = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
 
                 while (!disposed.get() && !restartRequested.get()) {
                     readExact(input, blockHdr, 5)
@@ -297,6 +335,16 @@ class BlueIrisStreamPlugin(
                                 packetBuf = ByteArray(maxOf(rawSize, packetBuf.size * 2))
                             }
                             readExact(input, packetBuf, rawSize)
+
+                            // Wait for initial SPS/PPS (or VPS/SPS/PPS for HEVC) before feeding slices
+                            // to prevent MediaCodec 'non-existing PPS 0 referenced' startup errors.
+                            if (!sawConfigNal) {
+                                if (containsCodecConfigNal(packetBuf, rawSize, isHevcStream)) {
+                                    sawConfigNal = true
+                                } else {
+                                    continue
+                                }
+                            }
 
                             // Lazy-create MediaCodec ONLY when real video NALs arrive (keeps Surface untouched for virtual status pages!)
                             // Use safe <=1280x720 initial format so 180-deg 4K panoramic cameras never fail configure() on emulators/phones.
@@ -497,8 +545,375 @@ class BlueIrisStreamPlugin(
                 (b[off + 3].toInt() and 0xFF)
         }
 
+        private fun containsCodecConfigNal(buf: ByteArray, len: Int, isHevc: Boolean): Boolean {
+            var i = 0
+            while (i + 4 < len) {
+                if (buf[i].toInt() == 0 && buf[i + 1].toInt() == 0) {
+                    val nalStart = when {
+                        buf[i + 2].toInt() == 1 -> i + 3
+                        buf[i + 2].toInt() == 0 && i + 3 < len && buf[i + 3].toInt() == 1 -> i + 4
+                        else -> -1
+                    }
+                    if (nalStart in 0 until len) {
+                        val b = buf[nalStart].toInt() and 0xFF
+                        if (isHevc) {
+                            val nalType = (b shr 1) and 0x3F
+                            if (nalType == 32 || nalType == 33 || nalType == 34 || nalType == 19 || nalType == 20) return true
+                        } else {
+                            val nalType = b and 0x1F
+                            if (nalType == 7 || nalType == 8 || nalType == 5) return true
+                        }
+                        i = nalStart
+                        continue
+                    }
+                }
+                i++
+            }
+            return false
+        }
+
         private fun sleepQuiet(ms: Long) {
             try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+        }
+    }
+
+    /**
+     * Native low-latency Live Audio Player for Blue Iris `GET /audio/{cam}`.
+     * Parses standard RIFF/WAVE header (16-bit PCM, G.711 u-law, or G.711 A-law) and plays via AudioTrack.
+     */
+    private class LiveAudioPlayer {
+        private val running = AtomicBoolean(false)
+        @Volatile private var worker: Thread? = null
+        @Volatile private var activeConn: HttpURLConnection? = null
+        @Volatile private var activeTrack: AudioTrack? = null
+
+        fun start(urlStr: String, userAgent: String) {
+            stop()
+            if (urlStr.isEmpty()) return
+            running.set(true)
+            val t = Thread {
+                runAudioLoop(urlStr, userAgent)
+            }.apply {
+                name = "BI-AudioListen"
+                isDaemon = true
+            }
+            worker = t
+            t.start()
+        }
+
+        fun stop() {
+            running.set(false)
+            try { activeConn?.disconnect() } catch (_: Throwable) {}
+            activeConn = null
+            try { activeTrack?.pause() } catch (_: Throwable) {}
+            try { activeTrack?.flush() } catch (_: Throwable) {}
+            try { activeTrack?.release() } catch (_: Throwable) {}
+            activeTrack = null
+            worker?.interrupt()
+            worker = null
+        }
+
+        private fun runAudioLoop(urlStr: String, userAgent: String) {
+            var conn: HttpURLConnection? = null
+            var track: AudioTrack? = null
+            try {
+                val url = URL(urlStr)
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    if (this is HttpsURLConnection) {
+                        sslSocketFactory = trustAllSslSocketFactory
+                        hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    }
+                    instanceFollowRedirects = false
+                    connectTimeout = 5000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Connection", "close")
+                    connect()
+                }
+                activeConn = conn
+                if (conn.responseCode !in 200..299) return
+
+                val input = BufferedInputStream(conn.inputStream, 16384)
+                var audioFormat = 1 // 1=PCM, 6=A-law, 7=u-law
+                var channels = 1
+                var sampleRate = 8000
+                var bitsPerSample = 16
+
+                // Read RIFF/WAVE header if present
+                input.mark(64)
+                val probe = ByteArray(12)
+                var read = 0
+                while (read < 12) {
+                    val n = input.read(probe, read, 12 - read)
+                    if (n <= 0) return
+                    read += n
+                }
+
+                if (probe[0] == 'R'.code.toByte() && probe[1] == 'I'.code.toByte() &&
+                    probe[2] == 'F'.code.toByte() && probe[3] == 'F'.code.toByte()
+                ) {
+                    // Walk chunks until 'data'
+                    val chunkHdr = ByteArray(8)
+                    while (running.get()) {
+                        var cr = 0
+                        while (cr < 8) {
+                            val n = input.read(chunkHdr, cr, 8 - cr)
+                            if (n <= 0) return
+                            cr += n
+                        }
+                        val chunkId = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                        val chunkSize = (chunkHdr[4].toInt() and 0xFF) or
+                            ((chunkHdr[5].toInt() and 0xFF) shl 8) or
+                            ((chunkHdr[6].toInt() and 0xFF) shl 16) or
+                            ((chunkHdr[7].toInt() and 0xFF) shl 24)
+
+                        if (chunkId == "fmt ") {
+                            val fmtSize = chunkSize.coerceIn(16, 256)
+                            val fmt = ByteArray(fmtSize)
+                            var fr = 0
+                            while (fr < fmtSize) {
+                                val n = input.read(fmt, fr, fmtSize - fr)
+                                if (n <= 0) return
+                                fr += n
+                            }
+                            audioFormat = (fmt[0].toInt() and 0xFF) or ((fmt[1].toInt() and 0xFF) shl 8)
+                            channels = ((fmt[2].toInt() and 0xFF) or ((fmt[3].toInt() and 0xFF) shl 8)).coerceIn(1, 2)
+                            sampleRate = ((fmt[4].toInt() and 0xFF) or
+                                ((fmt[5].toInt() and 0xFF) shl 8) or
+                                ((fmt[6].toInt() and 0xFF) shl 16) or
+                                ((fmt[7].toInt() and 0xFF) shl 24)).coerceIn(8000, 48000)
+                            bitsPerSample = ((fmt[14].toInt() and 0xFF) or ((fmt[15].toInt() and 0xFF) shl 8)).coerceIn(8, 16)
+                            val extra = chunkSize - fmtSize
+                            if (extra > 0) input.skip(extra.toLong())
+                        } else if (chunkId == "data") {
+                            break
+                        } else {
+                            if (chunkSize > 0) input.skip(chunkSize.toLong())
+                        }
+                    }
+                } else {
+                    input.reset()
+                }
+
+                val channelMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+                val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+                    .coerceAtLeast(2048)
+
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                activeTrack = track
+                track.play()
+
+                val rx = ByteArray(2048)
+                val pcmOut = ShortArray(2048)
+
+                while (running.get()) {
+                    val n = input.read(rx)
+                    if (n <= 0) break
+                    if (audioFormat == 7) {
+                        for (i in 0 until n) pcmOut[i] = ulawToPcm16(rx[i])
+                        track.write(pcmOut, 0, n)
+                    } else if (audioFormat == 6) {
+                        for (i in 0 until n) pcmOut[i] = alawToPcm16(rx[i])
+                        track.write(pcmOut, 0, n)
+                    } else if (bitsPerSample == 8) {
+                        for (i in 0 until n) pcmOut[i] = (((rx[i].toInt() and 0xFF) - 128) shl 8).toShort()
+                        track.write(pcmOut, 0, n)
+                    } else {
+                        track.write(rx, 0, n)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { track?.pause() } catch (_: Throwable) {}
+                try { track?.release() } catch (_: Throwable) {}
+                try { conn?.disconnect() } catch (_: Throwable) {}
+                if (activeTrack == track) activeTrack = null
+                if (activeConn == conn) activeConn = null
+            }
+        }
+
+        private fun ulawToPcm16(uVal: Byte): Short {
+            val inv = uVal.toInt().inv() and 0xFF
+            val sign = inv and 0x80
+            val exponent = (inv shr 4) and 0x07
+            val mantissa = inv and 0x0F
+            var sample = ((mantissa shl 3) + 0x84) shl exponent
+            sample -= 0x84
+            return (if (sign != 0) -sample else sample).toShort()
+        }
+
+        private fun alawToPcm16(aVal: Byte): Short {
+            val v = (aVal.toInt() xor 0x55) and 0xFF
+            var t = (v and 0x0F) shl 4
+            val seg = (v and 0x70) shr 4
+            t = when (seg) {
+                0 -> t + 8
+                1 -> t + 0x108
+                else -> (t + 0x108) shl (seg - 1)
+            }
+            return (if ((v and 0x80) != 0) t else -t).toShort()
+        }
+    }
+
+    /**
+     * Native Two-Way Push-to-Talk Microphone Streamer for Blue Iris `POST /audio/{cam}`.
+     * Captures 8kHz 16-bit mono PCM using hardware voice echo cancellation (`VOICE_COMMUNICATION`).
+     */
+    private class PushToTalkStreamer {
+        private val running = AtomicBoolean(false)
+        @Volatile private var worker: Thread? = null
+        @Volatile private var activeConn: HttpURLConnection? = null
+        @Volatile private var activeRecorder: AudioRecord? = null
+
+        @android.annotation.SuppressLint("MissingPermission")
+        fun start(urlStr: String, userAgent: String): Boolean {
+            stop()
+            if (urlStr.isEmpty()) return false
+            val sampleRate = 8000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(1600)
+
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            } catch (_: Throwable) {
+                return false
+            }
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                try { recorder.release() } catch (_: Throwable) {}
+                return false
+            }
+
+            activeRecorder = recorder
+            running.set(true)
+            val t = Thread {
+                runTalkLoop(urlStr, userAgent, recorder, sampleRate)
+            }.apply {
+                name = "BI-PushToTalk"
+                isDaemon = true
+            }
+            worker = t
+            t.start()
+            return true
+        }
+
+        fun stop() {
+            running.set(false)
+            try { activeRecorder?.stop() } catch (_: Throwable) {}
+            try { activeRecorder?.release() } catch (_: Throwable) {}
+            activeRecorder = null
+            try { activeConn?.disconnect() } catch (_: Throwable) {}
+            activeConn = null
+            worker?.interrupt()
+            worker = null
+        }
+
+        private fun runTalkLoop(urlStr: String, userAgent: String, recorder: AudioRecord, sampleRate: Int) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL(urlStr)
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    if (this is HttpsURLConnection) {
+                        sslSocketFactory = trustAllSslSocketFactory
+                        hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    }
+                    requestMethod = "POST"
+                    doOutput = true
+                    setChunkedStreamingMode(640)
+                    connectTimeout = 5000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Content-Type", "audio/x-wav")
+                    setRequestProperty("Connection", "close")
+                }
+                activeConn = conn
+
+                val out = conn.outputStream
+                out.write(buildStreamingWavHeader(sampleRate, 1, 16))
+                out.flush()
+
+                recorder.startRecording()
+                val buf = ByteArray(640) // 40ms chunks at 8kHz 16-bit mono
+                while (running.get()) {
+                    val n = recorder.read(buf, 0, buf.size)
+                    if (n > 0) {
+                        out.write(buf, 0, n)
+                        out.flush()
+                    } else if (n < 0) {
+                        break
+                    }
+                }
+                try { out.close() } catch (_: Throwable) {}
+                try { conn.responseCode } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+            } finally {
+                try { recorder.stop() } catch (_: Throwable) {}
+                try { recorder.release() } catch (_: Throwable) {}
+                try { conn?.disconnect() } catch (_: Throwable) {}
+                if (activeRecorder == recorder) activeRecorder = null
+                if (activeConn == conn) activeConn = null
+            }
+        }
+
+        private fun buildStreamingWavHeader(sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
+            val byteRate = sampleRate * channels * bitsPerSample / 8
+            val blockAlign = channels * bitsPerSample / 8
+            val h = ByteArray(44)
+            // RIFF header with indeterminate streaming size (0x7FFFFFFF)
+            h[0] = 'R'.code.toByte(); h[1] = 'I'.code.toByte(); h[2] = 'F'.code.toByte(); h[3] = 'F'.code.toByte()
+            putIntLE(h, 4, 0x7FFFFFFF)
+            h[8] = 'W'.code.toByte(); h[9] = 'A'.code.toByte(); h[10] = 'V'.code.toByte(); h[11] = 'E'.code.toByte()
+            // fmt chunk
+            h[12] = 'f'.code.toByte(); h[13] = 'm'.code.toByte(); h[14] = 't'.code.toByte(); h[15] = ' '.code.toByte()
+            putIntLE(h, 16, 16)
+            putShortLE(h, 20, 1) // PCM
+            putShortLE(h, 22, channels)
+            putIntLE(h, 24, sampleRate)
+            putIntLE(h, 28, byteRate)
+            putShortLE(h, 32, blockAlign)
+            putShortLE(h, 34, bitsPerSample)
+            // data chunk
+            h[36] = 'd'.code.toByte(); h[37] = 'a'.code.toByte(); h[38] = 't'.code.toByte(); h[39] = 'a'.code.toByte()
+            putIntLE(h, 40, 0x7FFFFFD8)
+            return h
+        }
+
+        private fun putIntLE(b: ByteArray, off: Int, v: Int) {
+            b[off] = (v and 0xFF).toByte()
+            b[off + 1] = ((v shr 8) and 0xFF).toByte()
+            b[off + 2] = ((v shr 16) and 0xFF).toByte()
+            b[off + 3] = ((v shr 24) and 0xFF).toByte()
+        }
+
+        private fun putShortLE(b: ByteArray, off: Int, v: Int) {
+            b[off] = (v and 0xFF).toByte()
+            b[off + 1] = ((v shr 8) and 0xFF).toByte()
         }
     }
 

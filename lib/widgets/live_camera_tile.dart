@@ -193,10 +193,11 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
       onVisibilityChanged: _onVisibilityChanged,
       child: GestureDetector(
         onTap: widget.onTap,
-        child: Container(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
           decoration: BoxDecoration(
             color: const Color(0xFF050608),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(8),
             border: Border.all(color: borderColor, width: borderWidth),
           ),
           clipBehavior: Clip.antiAlias,

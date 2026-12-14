@@ -119,5 +119,52 @@ class NativeStreamBridge {
       await _methodChannel.invokeMethod('disposeAllStreams');
     } catch (_) {}
   }
+
+  /// Starts native live audio playback from Blue Iris `GET /audio/{cam}`.
+  static Future<bool> startAudioListen({
+    required String url,
+    required String userAgent,
+  }) async {
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>('startAudioListen', {
+        'url': url,
+        'userAgent': userAgent,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Stops native live audio playback.
+  static Future<void> stopAudioListen() async {
+    try {
+      await _methodChannel.invokeMethod('stopAudioListen');
+    } catch (_) {}
+  }
+
+  /// Starts native two-way Push-to-Talk microphone streaming to Blue Iris `POST /audio/{cam}`.
+  /// Returns `'ok'`, `'denied'`, or an error message string.
+  static Future<String> startTalkback({
+    required String url,
+    required String userAgent,
+  }) async {
+    try {
+      final res = await _methodChannel.invokeMethod<String>('startTalkback', {
+        'url': url,
+        'userAgent': userAgent,
+      });
+      return res ?? 'error';
+    } catch (e) {
+      return 'error: $e';
+    }
+  }
+
+  /// Stops active Push-to-Talk microphone transmission.
+  static Future<void> stopTalkback() async {
+    try {
+      await _methodChannel.invokeMethod('stopTalkback');
+    } catch (_) {}
+  }
 }
 

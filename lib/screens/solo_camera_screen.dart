@@ -3,11 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/camera_info.dart';
 import '../services/blue_iris_client.dart';
+import '../services/native_stream_bridge.dart';
 import '../widgets/live_camera_tile.dart';
 
-/// Distraction-free Solo Full Screen live camera viewer.
+/// Pro Solo Full Screen live camera viewer.
+/// - Instant 0ms entry from Grid via `LiveStreamPool` (zero "Connecting..." flash).
 /// - Never crops video (`BoxFit.contain`), supports Portrait & Landscape auto-rotate.
-/// - Pinch-to-zoom (1.0x - 8.0x) & pan, swipe left/right between cameras when zoomed out.
+/// - Pinch-to-zoom (1.0x - 8.0x), double-tap toggle (1.0x <-> 2.5x), and one-tap Zoom buttons.
+/// - Native Live Audio (Mute/Unmute) + Two-Way Push-to-Talk Microphone with hardware AEC.
 /// - Manual quality selector pill (Auto / 4K / 1440p / 1080p / 720p / 480p / 360p).
 /// - Auto-shown press-and-hold Hardware PTZ Control Pad when `camera.isPtzSupported == true`.
 class SoloCameraScreen extends StatefulWidget {
@@ -41,6 +44,12 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   bool _ptzOpen = false;
   bool _isZoomed = false;
   double _currentScale = 1.0;
+
+  // Native Audio & Push-to-Talk state
+  bool _audioListening = false;
+  bool _talking = false;
+  bool _resumeAudioAfterTalk = false;
+
   Timer? _hudTimer;
   int? _activePtzButton;
 
@@ -59,6 +68,8 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   @override
   void dispose() {
     _stopActivePtz();
+    NativeStreamBridge.stopTalkback();
+    NativeStreamBridge.stopAudioListen();
     _hudTimer?.cancel();
     _zoomController.removeListener(_onZoomChanged);
     _zoomController.dispose();
@@ -102,9 +113,9 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
   void _scheduleHudHide() {
     _hudTimer?.cancel();
-    if (_ptzOpen) return;
-    _hudTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && !_ptzOpen) {
+    if (_ptzOpen || _talking) return;
+    _hudTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && !_ptzOpen && !_talking) {
         setState(() => _hudVisible = false);
       }
     });
@@ -113,6 +124,79 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   void _toggleHud() {
     setState(() => _hudVisible = !_hudVisible);
     if (_hudVisible) _scheduleHudHide();
+  }
+
+  Future<void> _toggleAudioListen() async {
+    HapticFeedback.selectionClick();
+    if (_audioListening) {
+      setState(() => _audioListening = false);
+      await NativeStreamBridge.stopAudioListen();
+    } else {
+      final url = widget.client.buildAudioListenUrl(_currentCamera);
+      setState(() => _audioListening = true);
+      final ok = await NativeStreamBridge.startAudioListen(
+        url: url,
+        userAgent: BlueIrisClient.browserUserAgent,
+      );
+      if (!ok && mounted) {
+        setState(() => _audioListening = false);
+      }
+    }
+    _scheduleHudHide();
+  }
+
+  Future<void> _startTalkback() async {
+    if (_talking) return;
+    HapticFeedback.mediumImpact();
+    _hudTimer?.cancel();
+
+    // Pause speaker output while transmitting to avoid acoustic feedback howl
+    _resumeAudioAfterTalk = _audioListening;
+    if (_audioListening) {
+      await NativeStreamBridge.stopAudioListen();
+    }
+
+    setState(() => _talking = true);
+    final url = widget.client.buildAudioTalkUrl(_currentCamera);
+    final res = await NativeStreamBridge.startTalkback(
+      url: url,
+      userAgent: BlueIrisClient.browserUserAgent,
+    );
+
+    if (!mounted) return;
+    if (res != 'ok') {
+      setState(() => _talking = false);
+      if (res == 'denied') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Microphone permission is required for two-way talkback.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      if (_resumeAudioAfterTalk) {
+        _resumeAudioAfterTalk = false;
+        await NativeStreamBridge.startAudioListen(
+          url: widget.client.buildAudioListenUrl(_currentCamera),
+          userAgent: BlueIrisClient.browserUserAgent,
+        );
+      }
+    }
+  }
+
+  Future<void> _stopTalkback() async {
+    if (!_talking) return;
+    HapticFeedback.lightImpact();
+    setState(() => _talking = false);
+    await NativeStreamBridge.stopTalkback();
+    if (_resumeAudioAfterTalk && mounted) {
+      _resumeAudioAfterTalk = false;
+      await NativeStreamBridge.startAudioListen(
+        url: widget.client.buildAudioListenUrl(_currentCamera),
+        userAgent: BlueIrisClient.browserUserAgent,
+      );
+    }
+    _scheduleHudHide();
   }
 
   void _startPtzHold(int button) {
@@ -133,6 +217,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   Widget build(BuildContext context) {
     final cam = _currentCamera;
     final qualityOptions = cam.supportedSoloQualities;
+    final bottomInset = MediaQuery.of(context).padding.bottom;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -143,14 +228,21 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
             controller: _pageController,
             physics: _isZoomed ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
             itemCount: widget.cameras.length,
-            onPageChanged: (idx) {
+            onPageChanged: (idx) async {
               _stopActivePtz();
+              await _stopTalkback();
               _zoomController.value = Matrix4.identity();
               setState(() {
                 _currentIndex = idx;
                 _selectedQuality = VideoQuality.auto;
                 if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
               });
+              if (_audioListening) {
+                await NativeStreamBridge.startAudioListen(
+                  url: widget.client.buildAudioListenUrl(widget.cameras[idx]),
+                  userAgent: BlueIrisClient.browserUserAgent,
+                );
+              }
             },
             itemBuilder: (context, idx) {
               final pageCam = widget.cameras[idx];
@@ -181,18 +273,18 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
           ),
 
           // Top HUD bar
-          if (_hudVisible)
+          if (_hudVisible || _talking)
             Positioned(
               top: 0,
               left: 0,
               right: 0,
               child: Container(
-                padding: EdgeInsets.fromLTRB(8, MediaQuery.of(context).padding.top + 6, 10, 10),
+                padding: EdgeInsets.fromLTRB(8, MediaQuery.of(context).padding.top + 6, 12, 12),
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: [Color(0xCC000000), Colors.transparent],
+                    colors: [Color(0xD9000000), Colors.transparent],
                   ),
                 ),
                 child: Row(
@@ -210,11 +302,21 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                             cam.name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
+                            style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w700),
                           ),
-                          Text(
-                            '${_currentIndex + 1} / ${widget.cameras.length}  •  ${_selectedQuality.label}',
-                            style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11),
+                          Row(
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF10B981)),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                '${_currentIndex + 1} / ${widget.cameras.length}  •  ${_selectedQuality.label}${_audioListening ? '  •  Audio' : ''}',
+                                style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 11),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -222,22 +324,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                     if (_isZoomed)
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
-                        child: _hudChip('1× Reset', onTap: () => _zoomController.value = Matrix4.identity()),
-                      ),
-                    if (cam.isPtzSupported)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: _hudChip(
-                          'PTZ',
-                          active: _ptzOpen,
-                          onTap: () {
-                            setState(() {
-                              _ptzOpen = !_ptzOpen;
-                              if (!_ptzOpen) _stopActivePtz();
-                            });
-                            if (!_ptzOpen) _scheduleHudHide();
-                          },
-                        ),
+                        child: _hudChip('1× Reset', onTap: () => _setZoomScale(1.0)),
                       ),
                     PopupMenuButton<VideoQuality>(
                       color: const Color(0xFF141821),
@@ -261,50 +348,171 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
               ),
             ),
 
-          // Bottom-left one-tap Digital Zoom controls (- / 1.0x / +) alongside pinch-to-zoom & double-tap
-          if (_hudVisible)
+          // Active Push-to-Talk banner
+          if (_talking)
             Positioned(
-              left: 14,
-              bottom: MediaQuery.of(context).padding.bottom + 18,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC121620),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFF333A4A)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    GestureDetector(
-                      onTap: () => _setZoomScale(_currentScale - 0.75),
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                        child: Icon(Icons.zoom_out, color: Colors.white, size: 20),
+              top: MediaQuery.of(context).padding.top + 62,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xE6DC2626),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: const Color(0xFFFCA5A5)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.mic, color: Colors.white, size: 15),
+                      SizedBox(width: 6),
+                      Text(
+                        'TALKING TO CAMERA…',
+                        style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.4),
                       ),
-                    ),
-                    GestureDetector(
-                      onTap: () => _setZoomScale(1.0),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                        child: Text(
-                          '${_currentScale.toStringAsFixed(1)}×',
-                          style: TextStyle(
-                            color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          // Bottom Pro Control Dock: Audio Listen | Hold-to-Talk Mic | Zoom | PTZ
+          if (_hudVisible || _talking)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: bottomInset + 16,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xD910141D),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFF2B3242)),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Live Audio Mute / Unmute
+                        _dockButton(
+                          icon: _audioListening ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                          label: _audioListening ? 'Sound' : 'Muted',
+                          active: _audioListening,
+                          activeColor: const Color(0xFF10B981),
+                          onTap: _toggleAudioListen,
+                        ),
+                        const SizedBox(width: 6),
+
+                        // Two-Way Push-to-Talk Microphone (Hold to Speak)
+                        GestureDetector(
+                          onLongPressStart: (_) => _startTalkback(),
+                          onLongPressEnd: (_) => _stopTalkback(),
+                          onLongPressCancel: _stopTalkback,
+                          onTap: () {
+                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Press and hold Talk to speak through the camera.'),
+                                duration: Duration(seconds: 2),
+                                behavior: SnackBarBehavior.floating,
+                              ),
+                            );
+                          },
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 140),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: _talking ? const Color(0xFFDC2626) : const Color(0xFF1B202D),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: _talking ? const Color(0xFFFCA5A5) : const Color(0xFF333B4E),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _talking ? Icons.mic : Icons.mic_none_rounded,
+                                  color: Colors.white,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  _talking ? 'Talking' : 'Hold Talk',
+                                  style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
+                        const SizedBox(width: 6),
+
+                        // Compact Digital Zoom (- / 1.0x / +)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1B202D),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFF333B4E)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              GestureDetector(
+                                onTap: () => _setZoomScale(_currentScale - 0.75),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                  child: Icon(Icons.zoom_out, color: Colors.white, size: 18),
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () => _setZoomScale(1.0),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                                  child: Text(
+                                    '${_currentScale.toStringAsFixed(1)}×',
+                                    style: TextStyle(
+                                      color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () => _setZoomScale(_currentScale + 0.75),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                  child: Icon(Icons.zoom_in, color: Colors.white, size: 18),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+
+                        // Auto-shown Hardware PTZ button
+                        if (cam.isPtzSupported) ...[
+                          const SizedBox(width: 6),
+                          _dockButton(
+                            icon: Icons.control_camera_rounded,
+                            label: 'PTZ',
+                            active: _ptzOpen,
+                            activeColor: const Color(0xFF0284C7),
+                            onTap: () {
+                              setState(() {
+                                _ptzOpen = !_ptzOpen;
+                                if (!_ptzOpen) _stopActivePtz();
+                              });
+                              if (!_ptzOpen) _scheduleHudHide();
+                            },
+                          ),
+                        ],
+                      ],
                     ),
-                    GestureDetector(
-                      onTap: () => _setZoomScale(_currentScale + 0.75),
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                        child: Icon(Icons.zoom_in, color: Colors.white, size: 20),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -313,10 +521,46 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
           if (_ptzOpen && cam.isPtzSupported)
             Positioned(
               right: 14,
-              bottom: MediaQuery.of(context).padding.bottom + 18,
+              bottom: bottomInset + 76,
               child: _buildPtzPad(),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _dockButton({
+    required IconData icon,
+    required String label,
+    required bool active,
+    required Color activeColor,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: active ? activeColor.withValues(alpha: 0.25) : const Color(0xFF1B202D),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: active ? activeColor : const Color(0xFF333B4E)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: active ? activeColor : Colors.white, size: 18),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? activeColor : Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -326,7 +570,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: active ? const Color(0xFF0284C7) : const Color(0xCC161A24),
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: active ? const Color(0xFF38BDF8) : const Color(0xFF333A4A)),
       ),
       child: Text(
@@ -438,4 +682,3 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     );
   }
 }
-

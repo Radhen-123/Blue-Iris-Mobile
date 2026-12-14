@@ -312,6 +312,18 @@ class BlueIrisClient {
     return '$_baseUrl/image/$id?session=${_session ?? ''}&q=85&t=$ts';
   }
 
+  /// Live audio stream URL (`GET /audio/{cam}` — standard Blue Iris WAV/PCM live audio feed).
+  String buildAudioListenUrl(CameraInfo camera) {
+    final id = Uri.encodeComponent(camera.id);
+    return '$_baseUrl/audio/$id?session=${_session ?? ''}';
+  }
+
+  /// Two-way push-to-talk backchannel URL (`POST /audio/{cam}` — 8kHz 16-bit mono PCM/WAV).
+  String buildAudioTalkUrl(CameraInfo camera) {
+    final id = Uri.encodeComponent(camera.id);
+    return '$_baseUrl/audio/$id?session=${_session ?? ''}';
+  }
+
   static (int, int) _computeAspectPreservingSize(CameraInfo cam, int boxW, int boxH) {
     if (cam.width < 120 || cam.height < 90) {
       return (boxW & ~7, boxH & ~7);
