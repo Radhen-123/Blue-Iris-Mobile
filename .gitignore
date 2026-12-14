@@ -40,3 +40,4 @@ ios/Runner/GeneratedPluginRegistrant.*
 .vscode/
 .DS_Store
 Thumbs.db
+Launch-Android-Emulator.exe
