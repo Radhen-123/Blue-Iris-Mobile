@@ -552,7 +552,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   }
 
   Widget _buildPortraitSmartGrid(List<CameraInfo> cameras) {
-    final rows = <List<(int Index, CameraInfo Cam)>>[];
+    final rows = <List<(int index, CameraInfo cam)>>[];
     var pending = <(int, CameraInfo)>[];
 
     for (int i = 0; i < cameras.length; i++) {
