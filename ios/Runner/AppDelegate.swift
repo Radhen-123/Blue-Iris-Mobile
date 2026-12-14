@@ -299,6 +299,13 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         let task = session.dataTask(with: req)
         self.dataTask = task
         task.resume()
+
+        // Fast fallback for virtual status cameras (e.g. X-401) that never emit H.264 packets
+        let expectedOpenTime = streamOpenedAt
+        workQueue.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, !self.disposed, !self.gotFrame, self.streamOpenedAt == expectedOpenTime else { return }
+            self.startCompositorFallback()
+        }
     }
 
     func urlSession(

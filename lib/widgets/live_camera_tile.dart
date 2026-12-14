@@ -16,6 +16,7 @@ class LiveCameraTile extends StatefulWidget {
   final bool isCellular;
   final bool isAppActive;
   final int streamEpoch;
+  final bool showNameOverlay;
   final VoidCallback onTap;
   final VoidCallback onAuthExpired;
 
@@ -28,6 +29,7 @@ class LiveCameraTile extends StatefulWidget {
     required this.isCellular,
     required this.isAppActive,
     required this.streamEpoch,
+    this.showNameOverlay = true,
     required this.onTap,
     required this.onAuthExpired,
   });
@@ -146,8 +148,8 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
       final created = await NativeStreamBridge.createStream(
         url: url,
         fallbackImageUrl: fallbackUrl,
-        width: _frameW,
-        height: _frameH,
+        width: _frameW.clamp(320, 1280),
+        height: _frameH.clamp(180, 720),
         userAgent: BlueIrisClient.browserUserAgent,
       );
       if (!mounted || !widget.isAppActive || !_isVisibleOnScreen) {
@@ -258,50 +260,51 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                   child: _pill('● REC', const Color(0xCC450A0A), const Color(0xFFEF4444)),
                 ),
 
-              // Bottom-left sleek camera name pill
-              Positioned(
-                left: 6,
-                bottom: 6,
-                right: 6,
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: const Color(0xB80A0C10),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: _statusText == 'Live'
-                                ? const Color(0xFF10B981)
-                                : const Color(0xFFEAB308),
-                          ),
-                        ),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            widget.camera.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Color(0xFFF3F4F6),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
+              // Bottom-left sleek camera name pill (hidden in List View where details appear on the right)
+              if (widget.showNameOverlay)
+                Positioned(
+                  left: 6,
+                  bottom: 6,
+                  right: 6,
+                  child: Align(
+                    alignment: Alignment.bottomLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB80A0C10),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: _statusText == 'Live'
+                                  ? const Color(0xFF10B981)
+                                  : const Color(0xFFEAB308),
                             ),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              widget.camera.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Color(0xFFF3F4F6),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
             ],
           ),
         ),

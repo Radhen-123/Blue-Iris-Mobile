@@ -297,9 +297,9 @@ class BlueIrisClient {
       VideoQuality.q1440p => (2560, 1440, 22, 4200, 60, '&decode=1'),
       VideoQuality.q1080p => (1920, 1080, 22, 2800, 60, isGrid ? '&decode=-1' : ''),
       VideoQuality.q720p => (1280, 720, 23, 1400, 45, isGrid ? '&decode=-1' : ''),
-      VideoQuality.q480p => (856, 480, 24, 700, 30, '&decode=-1'),
-      VideoQuality.q360p => (640, 360, 27, 350, 30, '&decode=-1'),
-      VideoQuality.auto => (856, 480, 24, 700, 30, '&decode=-1'),
+      VideoQuality.q480p => (camera.isPanoramic ? 1024 : 856, 480, 24, 800, 30, '&decode=-1'),
+      VideoQuality.q360p => (camera.isPanoramic ? 856 : 640, 360, 27, 400, 30, '&decode=-1'),
+      VideoQuality.auto => (camera.isPanoramic ? 1024 : 856, 480, 24, 800, 30, '&decode=-1'),
     };
 
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);

@@ -504,26 +504,128 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       );
     }
 
-    // List View: clean full-width single-column cards (never crops video!)
+    // List View: Live camera feed on the LEFT (never cropped), camera location & details on the RIGHT
     if (_viewMode == LiveViewMode.list && !isLandscape) {
       return ListView.separated(
-        padding: const EdgeInsets.all(6),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         itemCount: cameras.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 6),
+        separatorBuilder: (_, __) => const SizedBox(height: 8),
         itemBuilder: (context, idx) {
           final cam = cameras[idx];
-          return AspectRatio(
-            aspectRatio: cam.nativeAspectRatio,
-            child: LiveCameraTile(
-              client: _client,
-              camera: cam,
-              quality: VideoQuality.auto,
-              isGrid: true,
-              isCellular: _isCellular,
-              isAppActive: _appActive,
-              streamEpoch: _streamEpoch,
-              onTap: () => _openSolo(cameras, idx),
-              onAuthExpired: _handleStreamAuthExpired,
+          final resText = (cam.width > 0 && cam.height > 0) ? '${cam.width}×${cam.height}' : cam.id;
+          return GestureDetector(
+            onTap: () => _openSolo(cameras, idx),
+            child: Container(
+              height: 102,
+              decoration: BoxDecoration(
+                color: const Color(0xFF10131A),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFF1F2430)),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Row(
+                children: [
+                  // Left: Live camera feed (BoxFit.contain — never cropped!)
+                  SizedBox(
+                    width: 164,
+                    height: 102,
+                    child: LiveCameraTile(
+                      client: _client,
+                      camera: cam,
+                      quality: VideoQuality.auto,
+                      isGrid: true,
+                      isCellular: _isCellular,
+                      isAppActive: _appActive,
+                      streamEpoch: _streamEpoch,
+                      showNameOverlay: false,
+                      onTap: () => _openSolo(cameras, idx),
+                      onAuthExpired: _handleStreamAuthExpired,
+                    ),
+                  ),
+
+                  // Right: Camera location, site name, status, resolution & PTZ badge
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            cam.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '${_activeSite.name}  •  $resText',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
+                          ),
+                          const SizedBox(height: 7),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: cam.isNoSignal || !cam.isOnline
+                                          ? const Color(0xFFEAB308)
+                                          : const Color(0xFF10B981),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    cam.isNoSignal ? 'No Signal' : (cam.isOnline ? 'Live' : 'Status'),
+                                    style: TextStyle(
+                                      color: cam.isNoSignal || !cam.isOnline
+                                          ? const Color(0xFFEAB308)
+                                          : const Color(0xFF10B981),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (cam.isPtzSupported)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF17253B),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(color: const Color(0xFF38BDF8), width: 0.7),
+                                  ),
+                                  child: const Text(
+                                    'PTZ',
+                                    style: TextStyle(color: Color(0xFF38BDF8), fontSize: 9.5, fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8),
+                    child: Icon(Icons.chevron_right, color: Color(0xFF4B5563), size: 20),
+                  ),
+                ],
+              ),
             ),
           );
         },

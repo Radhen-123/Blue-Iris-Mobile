@@ -224,7 +224,7 @@ class BlueIrisStreamPlugin(
             var switchToCompositor = false
 
             try {
-                conn = openConnection(urlStr)
+                conn = openConnection(urlStr, readTimeoutMs = 4500)
                 activeConnection = conn
                 val code = conn.responseCode
                 if (code == 302 || code == 303 || code == 401 || code == 403) {
@@ -232,7 +232,7 @@ class BlueIrisStreamPlugin(
                     return Pair(false, false)
                 }
                 if (code !in 200..299) {
-                    return Pair(false, false)
+                    return Pair(false, true)
                 }
 
                 val input = BufferedInputStream(conn.inputStream, 65536)
@@ -245,7 +245,7 @@ class BlueIrisStreamPlugin(
                 if (startHdr[0] != 'b'.code.toByte() || startHdr[1] != 'l'.code.toByte() ||
                     startHdr[2] != 'u'.code.toByte() || startHdr[3] != 'e'.code.toByte()
                 ) {
-                    return Pair(false, false)
+                    return Pair(false, true)
                 }
 
                 var mime = MediaFormat.MIMETYPE_VIDEO_AVC
@@ -262,15 +262,6 @@ class BlueIrisStreamPlugin(
                         }
                     }
                 }
-
-                val surface: Surface = producer.surface
-                codec = MediaCodec.createDecoderByType(mime)
-                val fmt = MediaFormat.createVideoFormat(mime, initialWidth.coerceAtLeast(320), initialHeight.coerceAtLeast(180))
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
-                codec.configure(fmt, surface, null, 0)
-                codec.start()
 
                 val blockHdr = ByteArray(5)
                 val videoHdr = ByteArray(18)
@@ -300,19 +291,41 @@ class BlueIrisStreamPlugin(
                             }
                             readExact(input, packetBuf, rawSize)
 
-                            val inIdx = codec.dequeueInputBuffer(10_000)
+                            // Lazy-create MediaCodec ONLY when real video NALs arrive (keeps Surface untouched for virtual status pages!)
+                            // Use safe <=1280x720 initial format so 180-deg 4K panoramic cameras never fail configure() on emulators/phones.
+                            if (codec == null) {
+                                try {
+                                    val c = MediaCodec.createDecoderByType(mime)
+                                    val safeW = initialWidth.coerceIn(320, 1280)
+                                    val safeH = initialHeight.coerceIn(180, 720)
+                                    val fmt = MediaFormat.createVideoFormat(mime, safeW, safeH)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                                    }
+                                    c.configure(fmt, producer.surface, null, 0)
+                                    c.start()
+                                    codec = c
+                                } catch (_: Throwable) {
+                                    // Hardware decoder rejected format/resolution — cleanly fall back to /image/ compositor
+                                    switchToCompositor = true
+                                    break
+                                }
+                            }
+
+                            val activeCodec = codec!!
+                            val inIdx = activeCodec.dequeueInputBuffer(10_000)
                             if (inIdx >= 0) {
-                                val inBuf: ByteBuffer? = codec.getInputBuffer(inIdx)
+                                val inBuf: ByteBuffer? = activeCodec.getInputBuffer(inIdx)
                                 inBuf?.clear()
                                 inBuf?.put(packetBuf, 0, rawSize)
                                 val ptsUs = System.nanoTime() / 1000L
-                                codec.queueInputBuffer(inIdx, 0, rawSize, ptsUs, 0)
+                                activeCodec.queueInputBuffer(inIdx, 0, rawSize, ptsUs, 0)
                             }
 
-                            var outIdx = codec.dequeueOutputBuffer(bufferInfo, 0)
+                            var outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
                             while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                    val outFmt = codec.outputFormat
+                                    val outFmt = activeCodec.outputFormat
                                     val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
                                     val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
                                     if (w >= 64 && h >= 64) {
@@ -321,13 +334,14 @@ class BlueIrisStreamPlugin(
                                     }
                                 } else if (outIdx >= 0) {
                                     // Zero-copy GPU Surface render!
-                                    codec.releaseOutputBuffer(outIdx, true)
+                                    activeCodec.releaseOutputBuffer(outIdx, true)
                                     if (!gotFrame) {
                                         gotFrame = true
+                                        conn.readTimeout = 15000
                                         emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Live"))
                                     }
                                 }
-                                outIdx = codec.dequeueOutputBuffer(bufferInfo, 0)
+                                outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
                             }
                         }
                         1 -> { // Audio block (skip in Phase 1)
@@ -372,7 +386,11 @@ class BlueIrisStreamPlugin(
                     }
                 }
             } catch (_: Throwable) {
-                // Reconnect handled by outer loop
+                // If no binary video frame arrived (e.g. virtual X-401 status page timeout or unsupported codec),
+                // immediately fall back to Blue Iris's /image/{cam} compositor feed!
+                if (!gotFrame && !disposed.get() && !restartRequested.get()) {
+                    switchToCompositor = true
+                }
             } finally {
                 try { codec?.stop() } catch (_: Throwable) {}
                 try { codec?.release() } catch (_: Throwable) {}
@@ -426,7 +444,7 @@ class BlueIrisStreamPlugin(
             }
         }
 
-        private fun openConnection(urlStr: String): HttpURLConnection {
+        private fun openConnection(urlStr: String, readTimeoutMs: Int = 15000): HttpURLConnection {
             val url = URL(urlStr)
             val conn = url.openConnection() as HttpURLConnection
             if (conn is HttpsURLConnection) {
@@ -435,7 +453,7 @@ class BlueIrisStreamPlugin(
             }
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 5000
-            conn.readTimeout = 15000
+            conn.readTimeout = readTimeoutMs
             conn.setRequestProperty("User-Agent", userAgent)
             conn.setRequestProperty("Accept", "*/*")
             conn.setRequestProperty("Connection", "close")
