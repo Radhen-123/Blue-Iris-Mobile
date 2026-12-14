@@ -24,12 +24,43 @@ class SignalDirectApp extends StatelessWidget {
     return MaterialApp(
       title: 'Signal Direct',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
+      themeMode: ThemeMode.system,
+      theme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.light,
+        scaffoldBackgroundColor: const Color(0xFFF3F4F6),
+        colorScheme: const ColorScheme.light(
+          primary: Color(0xFFDC2626),
+          secondary: Color(0xFF0284C7),
+          surface: Colors.white,
+          onSurface: Color(0xFF111827),
+          onSurfaceVariant: Color(0xFF4B5563),
+          outlineVariant: Color(0xFFD1D5DB),
+        ),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Colors.white,
+          foregroundColor: Color(0xFF111827),
+          elevation: 0,
+          scrolledUnderElevation: 0.5,
+        ),
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.dark,
         scaffoldBackgroundColor: Colors.black,
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFFDC2626),
           secondary: Color(0xFF38BDF8),
           surface: Color(0xFF0E1015),
+          onSurface: Colors.white,
+          onSurfaceVariant: Color(0xFF9CA3AF),
+          outlineVariant: Color(0xFF232836),
+        ),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF0E1015),
+          foregroundColor: Colors.white,
+          elevation: 0,
+          scrolledUnderElevation: 0,
         ),
       ),
       home: const _BootstrapGate(),
@@ -134,21 +165,44 @@ class _BootstrapGateState extends State<_BootstrapGate> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
     if (_loading) {
-      return const Scaffold(
-        backgroundColor: Color(0xFF090A0E),
-        body: Center(child: CircularProgressIndicator(color: Color(0xFFDC2626))),
+      return Scaffold(
+        backgroundColor: theme.scaffoldBackgroundColor,
+        body: const Center(child: CircularProgressIndicator(color: Color(0xFFDC2626))),
       );
     }
 
     if (_biometricLocked) {
       return Scaffold(
-        backgroundColor: const Color(0xFF090A0E),
+        backgroundColor: theme.scaffoldBackgroundColor,
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Image.asset('assets/logo-dark.png', height: 42),
+              if (isDark)
+                Image.asset('assets/logo-dark.png', height: 42)
+              else
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Image.asset('assets/icon-1024.png', width: 42, height: 42),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      'Signal Direct',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                        color: theme.colorScheme.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
               const SizedBox(height: 18),
               ElevatedButton.icon(
                 onPressed: _bootstrap,
@@ -167,7 +221,7 @@ class _BootstrapGateState extends State<_BootstrapGate> {
 
     if (_activeSite == null) {
       return Scaffold(
-        backgroundColor: const Color(0xFF090A0E),
+        backgroundColor: theme.scaffoldBackgroundColor,
         body: Center(
           child: ElevatedButton(
             onPressed: _promptFirstSite,

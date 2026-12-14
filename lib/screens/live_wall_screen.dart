@@ -48,6 +48,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   bool _appActive = true;
   bool _biometricLockEnabled = false;
   int _streamEpoch = 0;
+  int _connectGeneration = 0;
 
   Timer? _keepAliveTimer;
   StreamSubscription<List<ConnectivityResult>>? _connSub;
@@ -125,38 +126,50 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     if (mounted) setState(() => _biometricLockEnabled = enabled);
   }
 
-  Future<void> _connectActiveSite() async {
+  Future<void> _connectActiveSite({bool clearExistingCameras = false}) async {
     if (!mounted) return;
-    setState(() {
-      _connecting = true;
-      _connectionError = null;
-    });
+    final gen = ++_connectGeneration;
+    final targetSite = _activeSite;
 
-    final password = await widget.store.loadPassword(_activeSite.id) ?? '';
-    final ok = await _client.connectToSite(_activeSite, password, preferLan: !_isCellular);
-    if (!mounted) return;
+    if (clearExistingCameras) {
+      setState(() {
+        _cameras = const [];
+        _connecting = true;
+        _connectionError = null;
+      });
+      await NativeStreamBridge.disposeAllStreams();
+    } else {
+      setState(() {
+        _connecting = true;
+        _connectionError = null;
+      });
+    }
+
+    final password = await widget.store.loadPassword(targetSite.id) ?? '';
+    final ok = await _client.connectToSite(targetSite, password, preferLan: !_isCellular);
+    if (!mounted || gen != _connectGeneration) return;
 
     if (!ok) {
       setState(() {
         _connecting = false;
-        _connectionError = _client.lastError ?? 'Unable to connect to ${_activeSite.name}.';
+        _connectionError = _client.lastError ?? 'Unable to connect to ${targetSite.name}.';
       });
       return;
     }
 
     // Auto-sync site name from Blue Iris server if it was still generic
-    if (_client.systemName.isNotEmpty && _activeSite.name == _activeSite.wanHost) {
-      final updated = _activeSite.copyWith(name: _client.systemName);
+    if (_client.systemName.isNotEmpty && targetSite.name == targetSite.wanHost) {
+      final updated = targetSite.copyWith(name: _client.systemName);
       final idx = _sites.indexWhere((s) => s.id == updated.id);
       if (idx >= 0) {
         _sites[idx] = updated;
-        _activeSite = updated;
+        if (_activeSite.id == updated.id) _activeSite = updated;
         await widget.store.saveSites(_sites);
       }
     }
 
     final cams = await _client.getCameras();
-    if (!mounted) return;
+    if (!mounted || gen != _connectGeneration) return;
 
     setState(() {
       _cameras = cams;
@@ -205,7 +218,8 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   Future<void> _openSolo(List<CameraInfo> list, int index) async {
     // Pause grid decoders while in Solo so Solo gets 100% full HD/4K hardware headroom
     setState(() => _appActive = false);
-    NativeStreamBridge.disposeAllStreams();
+    await NativeStreamBridge.disposeAllStreams();
+    if (!mounted) return;
 
     await Navigator.of(context).push(
       MaterialPageRoute(
@@ -261,7 +275,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       if (_activeSite.id == res.profile.id) {
         _activeSite = _sites.first;
         await widget.store.saveActiveSiteId(_activeSite.id);
-        await _connectActiveSite();
+        await _connectActiveSite(clearExistingCameras: true);
       } else {
         setState(() {});
       }
@@ -278,13 +292,20 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     _activeSite = res.profile;
     await widget.store.saveSites(_sites);
     await widget.store.saveActiveSiteId(_activeSite.id);
-    await _connectActiveSite();
+    await _connectActiveSite(clearExistingCameras: true);
   }
 
   void _showSiteSheet() {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final sheetBg = isDark ? const Color(0xFF11141C) : Colors.white;
+    final dividerColor = isDark ? const Color(0xFF232836) : const Color(0xFFE5E7EB);
+    final primaryText = theme.colorScheme.onSurface;
+    final secondaryText = theme.colorScheme.onSurfaceVariant;
+
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF11141C),
+      backgroundColor: sheetBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
       ),
@@ -298,9 +319,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
               children: [
                 Row(
                   children: [
-                    const Text(
+                    Text(
                       'Blue Iris Sites',
-                      style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+                      style: TextStyle(color: primaryText, fontSize: 16, fontWeight: FontWeight.w700),
                     ),
                     const Spacer(),
                     TextButton.icon(
@@ -308,33 +329,33 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                         Navigator.of(ctx).pop();
                         _openAddOrEditSite();
                       },
-                      icon: const Icon(Icons.add, size: 18, color: Color(0xFFEF4444)),
-                      label: const Text('Add Site', style: TextStyle(color: Color(0xFFEF4444), fontWeight: FontWeight.w600)),
+                      icon: const Icon(Icons.add, size: 18, color: Color(0xFFDC2626)),
+                      label: const Text('Add Site', style: TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w600)),
                     ),
                   ],
                 ),
-                const Divider(color: Color(0xFF232836), height: 14),
+                Divider(color: dividerColor, height: 14),
                 ..._sites.map((site) {
                   final active = site.id == _activeSite.id;
                   return ListTile(
                     contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                     leading: Icon(
                       active ? Icons.radio_button_checked : Icons.radio_button_off,
-                      color: active ? const Color(0xFF10B981) : const Color(0xFF6B7280),
+                      color: active ? const Color(0xFF10B981) : secondaryText,
                     ),
                     title: Text(
                       site.name,
                       style: TextStyle(
-                        color: Colors.white,
+                        color: primaryText,
                         fontWeight: active ? FontWeight.w700 : FontWeight.w500,
                       ),
                     ),
                     subtitle: Text(
                       active && _client.usingLanEndpoint ? '${site.lanHost}:${site.lanPort} (LAN)' : site.displayEndpoint,
-                      style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 12),
+                      style: TextStyle(color: secondaryText, fontSize: 12),
                     ),
                     trailing: IconButton(
-                      icon: const Icon(Icons.edit_outlined, color: Color(0xFF9CA3AF), size: 20),
+                      icon: Icon(Icons.edit_outlined, color: secondaryText, size: 20),
                       onPressed: () {
                         Navigator.of(ctx).pop();
                         _openAddOrEditSite(existing: site);
@@ -343,18 +364,17 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     onTap: () async {
                       Navigator.of(ctx).pop();
                       if (site.id != _activeSite.id) {
-                        NativeStreamBridge.disposeAllStreams();
                         _activeSite = site;
                         await widget.store.saveActiveSiteId(site.id);
-                        await _connectActiveSite();
+                        await _connectActiveSite(clearExistingCameras: true);
                       }
                     },
                   );
                 }),
-                const Divider(color: Color(0xFF232836), height: 14),
+                Divider(color: dividerColor, height: 14),
                 SwitchListTile(
                   contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                  title: const Text('Require Face ID / Fingerprint', style: TextStyle(color: Color(0xFFD1D5DB), fontSize: 13.5)),
+                  title: Text('Require Face ID / Fingerprint', style: TextStyle(color: primaryText, fontSize: 13.5)),
                   activeThumbColor: const Color(0xFFDC2626),
                   value: _biometricLockEnabled,
                   onChanged: (v) async {
@@ -373,18 +393,29 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final onSurface = theme.colorScheme.onSurface;
+    final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
+
     return OrientationBuilder(
       builder: (context, orientation) {
         final isLandscape = orientation == Orientation.landscape;
         final visible = _visibleCameras;
 
         return Scaffold(
-          backgroundColor: Colors.black,
+          backgroundColor: isLandscape ? Colors.black : theme.scaffoldBackgroundColor,
           appBar: isLandscape
               ? null
               : AppBar(
-                  backgroundColor: const Color(0xFF0E1015),
+                  backgroundColor: theme.appBarTheme.backgroundColor,
                   elevation: 0,
+                  bottom: isDark
+                      ? null
+                      : PreferredSize(
+                          preferredSize: const Size.fromHeight(1),
+                          child: Container(height: 1, color: const Color(0xFFE5E7EB)),
+                        ),
                   titleSpacing: 12,
                   title: GestureDetector(
                     onTap: _showSiteSheet,
@@ -409,17 +440,17 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                       _activeSite.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700),
+                                      style: TextStyle(color: onSurface, fontSize: 14.5, fontWeight: FontWeight.w700),
                                     ),
                                   ),
-                                  const Icon(Icons.keyboard_arrow_down, color: Color(0xFF9CA3AF), size: 18),
+                                  Icon(Icons.keyboard_arrow_down, color: onSurfaceVariant, size: 18),
                                 ],
                               ),
                               Text(
                                 _connecting
                                     ? 'Connecting…'
                                     : '${visible.length} live${_client.usingLanEndpoint ? ' • LAN' : _isCellular ? ' • 5G/LTE' : ''}',
-                                style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 10.5),
+                                style: TextStyle(color: onSurfaceVariant, fontSize: 10.5),
                               ),
                             ],
                           ),
@@ -431,15 +462,15 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     IconButton(
                       icon: Icon(
                         _viewMode == LiveViewMode.grid ? Icons.view_agenda_outlined : Icons.grid_view_rounded,
-                        color: const Color(0xFFE5E7EB),
+                        color: onSurface,
                       ),
                       tooltip: _viewMode == LiveViewMode.grid ? 'Switch to List View' : 'Switch to Grid View',
                       onPressed: _toggleViewMode,
                     ),
                     IconButton(
-                      icon: const Icon(Icons.refresh, color: Color(0xFFE5E7EB)),
+                      icon: Icon(Icons.refresh, color: onSurface),
                       tooltip: 'Reconnect & refresh',
-                      onPressed: _connectActiveSite,
+                      onPressed: () => _connectActiveSite(clearExistingCameras: true),
                     ),
                   ],
                 ),
@@ -454,14 +485,19 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   }
 
   Widget _buildBody(List<CameraInfo> cameras, bool isLandscape) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final onSurface = theme.colorScheme.onSurface;
+    final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
+
     if (_connecting && cameras.isEmpty) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            CircularProgressIndicator(color: Color(0xFFDC2626)),
-            SizedBox(height: 12),
-            Text('Connecting to Blue Iris…', style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 13)),
+            const CircularProgressIndicator(color: Color(0xFFDC2626)),
+            const SizedBox(height: 12),
+            Text('Connecting to Blue Iris…', style: TextStyle(color: onSurfaceVariant, fontSize: 13)),
           ],
         ),
       );
@@ -479,21 +515,24 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
               Text(
                 _connectionError!,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Color(0xFFE5E7EB), fontSize: 13.5),
+                style: TextStyle(color: onSurface, fontSize: 13.5),
               ),
               const SizedBox(height: 16),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   ElevatedButton(
-                    onPressed: _connectActiveSite,
+                    onPressed: () => _connectActiveSite(clearExistingCameras: true),
                     style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626), foregroundColor: Colors.white),
                     child: const Text('Retry'),
                   ),
                   const SizedBox(width: 10),
                   OutlinedButton(
                     onPressed: () => _openAddOrEditSite(existing: _activeSite),
-                    style: OutlinedButton.styleFrom(foregroundColor: Colors.white, side: const BorderSide(color: Color(0xFF374151))),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: onSurface,
+                      side: BorderSide(color: theme.colorScheme.outlineVariant),
+                    ),
                     child: const Text('Edit Site'),
                   ),
                 ],
@@ -506,6 +545,11 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
 
     // List View: Live camera feed on the LEFT (never cropped), camera location & details on the RIGHT
     if (_viewMode == LiveViewMode.list && !isLandscape) {
+      final cardBg = isDark ? const Color(0xFF10131A) : Colors.white;
+      final cardBorder = isDark ? const Color(0xFF1F2430) : const Color(0xFFE2E8F0);
+      final ptzBg = isDark ? const Color(0xFF17253B) : const Color(0xFFE0F2FE);
+      final ptzFg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+
       return ListView.separated(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         itemCount: cameras.length,
@@ -518,9 +562,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
             child: Container(
               height: 102,
               decoration: BoxDecoration(
-                color: const Color(0xFF10131A),
+                color: cardBg,
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF1F2430)),
+                border: Border.all(color: cardBorder),
               ),
               clipBehavior: Clip.antiAlias,
               child: Row(
@@ -530,6 +574,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     width: 164,
                     height: 102,
                     child: LiveCameraTile(
+                      key: ValueKey('list_${_activeSite.id}_${cam.id}'),
                       client: _client,
                       camera: cam,
                       quality: VideoQuality.auto,
@@ -555,8 +600,8 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                             cam.name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
+                            style: TextStyle(
+                              color: onSurface,
                               fontSize: 14.5,
                               fontWeight: FontWeight.w700,
                             ),
@@ -566,7 +611,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                             '${_activeSite.name}  •  $resText',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
+                            style: TextStyle(color: onSurfaceVariant, fontSize: 11.5),
                           ),
                           const SizedBox(height: 7),
                           Wrap(
@@ -583,7 +628,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
                                       color: cam.isNoSignal || !cam.isOnline
-                                          ? const Color(0xFFEAB308)
+                                          ? const Color(0xFFD97706)
                                           : const Color(0xFF10B981),
                                     ),
                                   ),
@@ -592,8 +637,8 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                     cam.isNoSignal ? 'No Signal' : (cam.isOnline ? 'Live' : 'Status'),
                                     style: TextStyle(
                                       color: cam.isNoSignal || !cam.isOnline
-                                          ? const Color(0xFFEAB308)
-                                          : const Color(0xFF10B981),
+                                          ? const Color(0xFFD97706)
+                                          : const Color(0xFF059669),
                                       fontSize: 11,
                                       fontWeight: FontWeight.w600,
                                     ),
@@ -604,13 +649,13 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                 Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFF17253B),
+                                    color: ptzBg,
                                     borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(color: const Color(0xFF38BDF8), width: 0.7),
+                                    border: Border.all(color: ptzFg, width: 0.7),
                                   ),
-                                  child: const Text(
+                                  child: Text(
                                     'PTZ',
-                                    style: TextStyle(color: Color(0xFF38BDF8), fontSize: 9.5, fontWeight: FontWeight.w700),
+                                    style: TextStyle(color: ptzFg, fontSize: 9.5, fontWeight: FontWeight.w700),
                                   ),
                                 ),
                             ],
@@ -620,9 +665,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     ),
                   ),
 
-                  const Padding(
-                    padding: EdgeInsets.only(right: 8),
-                    child: Icon(Icons.chevron_right, color: Color(0xFF4B5563), size: 20),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Icon(Icons.chevron_right, color: onSurfaceVariant, size: 20),
                   ),
                 ],
               ),
@@ -649,6 +694,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       itemBuilder: (context, idx) {
         final cam = cameras[idx];
         return LiveCameraTile(
+          key: ValueKey('grid_${_activeSite.id}_${cam.id}'),
           client: _client,
           camera: cam,
           quality: VideoQuality.auto,

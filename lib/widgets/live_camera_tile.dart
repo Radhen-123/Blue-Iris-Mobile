@@ -72,12 +72,23 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
       return;
     }
 
-    final needsRestart = oldWidget.camera.id != widget.camera.id ||
+    final epochOrCamChanged = oldWidget.camera.id != widget.camera.id ||
+        oldWidget.streamEpoch != widget.streamEpoch;
+    final needsRestart = epochOrCamChanged ||
         oldWidget.quality != widget.quality ||
         oldWidget.isGrid != widget.isGrid ||
         oldWidget.isCellular != widget.isCellular ||
-        oldWidget.streamEpoch != widget.streamEpoch ||
         (!oldWidget.isAppActive && widget.isAppActive);
+
+    if (epochOrCamChanged) {
+      // Ensure any stale native handle (e.g. after site switch / disposeAllStreams) is cleared
+      // so we always allocate a fresh native stream rather than updating a disposed ID.
+      _disposeStream();
+      _isRecording = widget.camera.isRecording;
+      _frameW = widget.camera.width > 0 ? widget.camera.width : 1280;
+      _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
+      _statusText = 'Connecting…';
+    }
 
     if (needsRestart && _isVisibleOnScreen) {
       _startOrUpdateStream();
@@ -193,8 +204,9 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return VisibilityDetector(
-      key: ValueKey('vis_${widget.camera.id}_${widget.isGrid}'),
+      key: ValueKey('vis_${widget.key ?? widget.camera.id}_${widget.isGrid}_${widget.streamEpoch}'),
       onVisibilityChanged: _onVisibilityChanged,
       child: GestureDetector(
         onTap: widget.onTap,
@@ -202,7 +214,10 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
           decoration: BoxDecoration(
             color: const Color(0xFF050608),
             borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: const Color(0xFF1E2430), width: 1),
+            border: Border.all(
+              color: isDark ? const Color(0xFF1E2430) : const Color(0xFFD1D5DB),
+              width: 1,
+            ),
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(

@@ -138,18 +138,23 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final onSurface = theme.colorScheme.onSurface;
+    final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
     final isEdit = widget.existing != null;
+
     return Scaffold(
-      backgroundColor: const Color(0xFF090A0E),
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: widget.isFirstRun
           ? null
           : AppBar(
-              backgroundColor: const Color(0xFF0E1015),
+              backgroundColor: theme.appBarTheme.backgroundColor,
               title: Text(isEdit ? 'Edit Site' : 'Add Blue Iris Site'),
               actions: [
                 if (isEdit)
                   IconButton(
-                    icon: const Icon(Icons.delete_outline, color: Color(0xFFF87171)),
+                    icon: const Icon(Icons.delete_outline, color: Color(0xFFDC2626)),
                     tooltip: 'Delete site',
                     onPressed: _connecting
                         ? null
@@ -175,18 +180,34 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (widget.isFirstRun) ...[
-                      Image.asset('assets/logo-dark.png', height: 46),
+                      if (isDark)
+                        Image.asset('assets/logo-dark.png', height: 46)
+                      else
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Image.asset('assets/icon-1024.png', width: 42, height: 42),
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              'Signal Direct',
+                              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: onSurface),
+                            ),
+                          ],
+                        ),
                       const SizedBox(height: 16),
-                      const Text(
+                      Text(
                         'Connect to Blue Iris',
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: Colors.white),
+                        style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: onSurface),
                       ),
                       const SizedBox(height: 4),
-                      const Text(
+                      Text(
                         'Sign in once — your server is saved securely on this device.',
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12.5, color: Color(0xFF9CA3AF)),
+                        style: TextStyle(fontSize: 12.5, color: onSurfaceVariant),
                       ),
                       const SizedBox(height: 22),
                     ],
@@ -196,6 +217,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                         Expanded(
                           flex: 3,
                           child: _field(
+                            context: context,
                             controller: _wanHostCtrl,
                             label: 'Server IP or Hostname',
                             hint: '203.0.113.10',
@@ -207,6 +229,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                         Expanded(
                           flex: 1,
                           child: _field(
+                            context: context,
                             controller: _wanPortCtrl,
                             label: 'Port',
                             hint: '81',
@@ -222,6 +245,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                     const SizedBox(height: 12),
 
                     _field(
+                      context: context,
                       controller: _userCtrl,
                       label: 'Username',
                       hint: 'Blue Iris username',
@@ -232,12 +256,12 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                     TextFormField(
                       controller: _passCtrl,
                       obscureText: _obscurePass,
-                      style: const TextStyle(color: Colors.white),
-                      decoration: _inputDecoration('Password', 'Blue Iris password').copyWith(
+                      style: TextStyle(color: onSurface, fontSize: 14),
+                      decoration: _inputDecoration(context, 'Password', 'Blue Iris password').copyWith(
                         suffixIcon: IconButton(
                           icon: Icon(
                             _obscurePass ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-                            color: const Color(0xFF9CA3AF),
+                            color: onSurfaceVariant,
                             size: 20,
                           ),
                           onPressed: () => setState(() => _obscurePass = !_obscurePass),
@@ -248,7 +272,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
 
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Use HTTPS', style: TextStyle(color: Color(0xFFD1D5DB), fontSize: 13.5)),
+                      title: Text('Use HTTPS', style: TextStyle(color: onSurface, fontSize: 13.5)),
                       activeThumbColor: const Color(0xFFDC2626),
                       value: _useHttps,
                       onChanged: (v) => setState(() => _useHttps = v),
@@ -264,13 +288,13 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                           children: [
                             Icon(
                               _showAdvanced ? Icons.expand_less : Icons.expand_more,
-                              color: const Color(0xFF9CA3AF),
+                              color: onSurfaceVariant,
                               size: 20,
                             ),
                             const SizedBox(width: 6),
-                            const Text(
+                            Text(
                               'Optional: Local Wi-Fi LAN IP & Custom Name',
-                              style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5, fontWeight: FontWeight.w500),
+                              style: TextStyle(color: onSurfaceVariant, fontSize: 12.5, fontWeight: FontWeight.w500),
                             ),
                           ],
                         ),
@@ -283,6 +307,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                           Expanded(
                             flex: 3,
                             child: _field(
+                              context: context,
                               controller: _lanHostCtrl,
                               label: 'Local LAN IP (Optional)',
                               hint: '192.168.1.5',
@@ -293,6 +318,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                           Expanded(
                             flex: 1,
                             child: _field(
+                              context: context,
                               controller: _lanPortCtrl,
                               label: 'LAN Port',
                               hint: '81',
@@ -303,6 +329,7 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                       ),
                       const SizedBox(height: 10),
                       _field(
+                        context: context,
                         controller: _nameCtrl,
                         label: 'Site Name (Optional)',
                         hint: 'Auto-filled from Blue Iris server',
@@ -314,13 +341,18 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                       Container(
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF2B1215),
+                          color: isDark ? const Color(0xFF2B1215) : const Color(0xFFFEF2F2),
                           borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: const Color(0xFF7F1D1D)),
+                          border: Border.all(
+                            color: isDark ? const Color(0xFF7F1D1D) : const Color(0xFFFCA5A5),
+                          ),
                         ),
                         child: Text(
                           _error!,
-                          style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 12.5),
+                          style: TextStyle(
+                            color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFB91C1C),
+                            fontSize: 12.5,
+                          ),
                         ),
                       ),
                     ],
@@ -358,41 +390,47 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
   }
 
   Widget _field({
+    required BuildContext context,
     required TextEditingController controller,
     required String label,
     required String hint,
     TextInputType? keyboardType,
     String? Function(String?)? validator,
   }) {
+    final onSurface = Theme.of(context).colorScheme.onSurface;
     return TextFormField(
       controller: controller,
       keyboardType: keyboardType,
       validator: validator,
-      style: const TextStyle(color: Colors.white, fontSize: 14),
-      decoration: _inputDecoration(label, hint),
+      style: TextStyle(color: onSurface, fontSize: 14),
+      decoration: _inputDecoration(context, label, hint),
     );
   }
 
-  InputDecoration _inputDecoration(String label, String hint) {
+  InputDecoration _inputDecoration(BuildContext context, String label, String hint) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final borderColor = isDark ? const Color(0xFF2A303E) : const Color(0xFFCBD5E1);
+
     return InputDecoration(
       labelText: label,
       hintText: hint,
-      labelStyle: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 13),
-      hintStyle: const TextStyle(color: Color(0xFF4B5563), fontSize: 13),
+      labelStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 13),
+      hintStyle: TextStyle(color: isDark ? const Color(0xFF4B5563) : const Color(0xFF9CA3AF), fontSize: 13),
       filled: true,
-      fillColor: const Color(0xFF14171F),
+      fillColor: isDark ? const Color(0xFF14171F) : Colors.white,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: Color(0xFF2A303E)),
+        borderSide: BorderSide(color: borderColor),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: Color(0xFF2A303E)),
+        borderSide: BorderSide(color: borderColor),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: Color(0xFFEF4444)),
+        borderSide: const BorderSide(color: Color(0xFFDC2626)),
       ),
     );
   }
