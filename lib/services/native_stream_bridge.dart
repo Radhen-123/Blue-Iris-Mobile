@@ -1,0 +1,122 @@
+import 'dart:async';
+import 'package:flutter/services.dart';
+
+class NativeStreamHandle {
+  final int streamId;
+  final int textureId;
+
+  const NativeStreamHandle({required this.streamId, required this.textureId});
+}
+
+class NativeStreamEvent {
+  final int streamId;
+  final String type; // 'frameSize' | 'telemetry' | 'status' | 'authExpired'
+  final int? width;
+  final int? height;
+  final bool? isRecording;
+  final bool? isMotion;
+  final bool? isTriggered;
+  final String? statusText;
+
+  const NativeStreamEvent({
+    required this.streamId,
+    required this.type,
+    this.width,
+    this.height,
+    this.isRecording,
+    this.isMotion,
+    this.isTriggered,
+    this.statusText,
+  });
+
+  factory NativeStreamEvent.fromMap(Map<dynamic, dynamic> map) {
+    return NativeStreamEvent(
+      streamId: (map['streamId'] as num?)?.toInt() ?? -1,
+      type: (map['type'] as String?) ?? '',
+      width: (map['width'] as num?)?.toInt(),
+      height: (map['height'] as num?)?.toInt(),
+      isRecording: map['rec'] as bool?,
+      isMotion: map['motion'] as bool?,
+      isTriggered: map['triggered'] as bool?,
+      statusText: map['status'] as String?,
+    );
+  }
+}
+
+/// Platform bridge to zero-copy hardware video decoders:
+/// - iOS: Swift VideoToolbox (VTDecompressionSession -> IOSurface CVPixelBuffer -> Metal FlutterTexture)
+/// - Android: Kotlin MediaCodec Async Hardware -> SurfaceProducer GPU texture
+class NativeStreamBridge {
+  static const _methodChannel = MethodChannel('signal_direct/video_stream');
+  static const _eventChannel = EventChannel('signal_direct/video_events');
+
+  static Stream<NativeStreamEvent>? _events;
+
+  static Stream<NativeStreamEvent> get events {
+    _events ??= _eventChannel
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => NativeStreamEvent.fromMap(e as Map));
+    return _events!;
+  }
+
+  static Future<int> getMaxHardwareDecoders() async {
+    try {
+      final res = await _methodChannel.invokeMethod<int>('getMaxHardwareDecoders');
+      return (res ?? 8).clamp(4, 16);
+    } catch (_) {
+      return 8;
+    }
+  }
+
+  static Future<NativeStreamHandle?> createStream({
+    required String url,
+    required String fallbackImageUrl,
+    required int width,
+    required int height,
+    required String userAgent,
+  }) async {
+    try {
+      final res = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('createStream', {
+        'url': url,
+        'fallbackImageUrl': fallbackImageUrl,
+        'width': width,
+        'height': height,
+        'userAgent': userAgent,
+      });
+      if (res == null) return null;
+      return NativeStreamHandle(
+        streamId: (res['streamId'] as num).toInt(),
+        textureId: (res['textureId'] as num).toInt(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> updateStream({
+    required int streamId,
+    required String url,
+    required String fallbackImageUrl,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod('updateStream', {
+        'streamId': streamId,
+        'url': url,
+        'fallbackImageUrl': fallbackImageUrl,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> disposeStream(int streamId) async {
+    try {
+      await _methodChannel.invokeMethod('disposeStream', {'streamId': streamId});
+    } catch (_) {}
+  }
+
+  static Future<void> disposeAllStreams() async {
+    try {
+      await _methodChannel.invokeMethod('disposeAllStreams');
+    } catch (_) {}
+  }
+}

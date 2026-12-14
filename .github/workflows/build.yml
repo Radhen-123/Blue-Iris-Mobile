@@ -1,0 +1,82 @@
+name: Build Android & iOS
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android APK & AAB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap missing Android platform files (preserving custom Kotlin & Gradle)
+        run: |
+          if [ ! -f android/gradlew ]; then
+            flutter create --platforms=android --org=com.signaldirect --project-name=signal_direct_mobile .
+          fi
+
+      - name: Install dependencies & analyze
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Build Android App Bundle (Google Play)
+        run: flutter build appbundle --release
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-direct-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Upload Android AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-direct-android-aab
+          path: build/app/outputs/bundle/release/app-release.aab
+
+  ios:
+    name: iOS Build (macOS Xcode)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap missing iOS Xcode project files (preserving custom Swift plugin)
+        run: |
+          if [ ! -f ios/Runner.xcodeproj/project.pbxproj ]; then
+            flutter create --platforms=ios --org=com.signaldirect --project-name=signal_direct_mobile .
+          fi
+
+      - name: Install dependencies & build iOS (no-codesign CI verification)
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Upload iOS Runner.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-direct-ios-app
+          path: build/ios/iphoneos/Runner.app

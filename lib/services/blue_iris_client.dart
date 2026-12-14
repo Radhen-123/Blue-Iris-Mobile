@@ -1,0 +1,390 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import '../models/camera_info.dart';
+import '../models/site_profile.dart';
+
+/// Direct-to-Blue-Iris JSON API client and stream URL builder.
+/// Ports all production reliability fixes from Signal Direct Desktop:
+/// - Browser User-Agent headers (prevents Blue Iris 5.9.9+/6.0 empty-response IP auto-bans)
+/// - Two-step MD5 challenge-response login reading server's `system name`
+/// - LAN-first -> WAN automatic failover for dual-address sites
+/// - Exponential backoff on forcible socket reset so IP auto-bans can expire cleanly
+class BlueIrisClient {
+  static const String browserUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  late final HttpClient _http;
+  String _baseUrl = '';
+  String _username = '';
+  String _password = '';
+  String? _session;
+  String _systemName = 'Blue Iris';
+  String _serverVersion = '';
+  String? _lastError;
+  bool _usingLanEndpoint = false;
+  DateTime _nextReconnectAllowedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _consecutiveFailures = 0;
+
+  BlueIrisClient() {
+    _http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 15)
+      ..maxConnectionsPerHost = 6
+      ..badCertificateCallback = (_, __, ___) => true;
+  }
+
+  String get baseUrl => _baseUrl;
+  String? get session => _session;
+  bool get isAuthenticated => _session != null && _session!.isNotEmpty;
+  String get systemName => _systemName;
+  String get serverVersion => _serverVersion;
+  String? get lastError => _lastError;
+  bool get usingLanEndpoint => _usingLanEndpoint;
+  bool get isBackingOff => DateTime.now().isBefore(_nextReconnectAllowedAt);
+
+  /// Connects directly to the Blue Iris server (probing optional LAN IP first for ~650ms when available,
+  /// then seamlessly falling back to the port-forwarded WAN IP/domain).
+  Future<bool> connectToSite(SiteProfile site, String password, {bool preferLan = true}) async {
+    _username = site.username.trim();
+    _password = password;
+    _lastError = null;
+    _session = null;
+    _usingLanEndpoint = false;
+
+    final scheme = site.useHttps ? 'https' : 'http';
+    String chosenHost = site.wanHost.trim();
+    int chosenPort = site.wanPort;
+
+    if (preferLan && site.hasLanFallback) {
+      final lanReachable = await _probeTcp(site.lanHost.trim(), site.lanPort, const Duration(milliseconds: 650));
+      if (lanReachable) {
+        chosenHost = site.lanHost.trim();
+        chosenPort = site.lanPort;
+        _usingLanEndpoint = true;
+      }
+    }
+
+    _baseUrl = '$scheme://$chosenHost:$chosenPort';
+    final ok = await authenticate();
+    if (!ok && _usingLanEndpoint && site.wanHost.trim().isNotEmpty) {
+      // LAN port responded to TCP but auth/HTTP failed — fall back to WAN
+      _usingLanEndpoint = false;
+      _baseUrl = '$scheme://${site.wanHost.trim()}:${site.wanPort}';
+      return authenticate();
+    }
+    return ok;
+  }
+
+  Future<bool> authenticate() async {
+    if (_baseUrl.isEmpty || _username.isEmpty) {
+      _lastError = 'Server address and username are required.';
+      return false;
+    }
+
+    try {
+      // Step 1: Request login challenge session
+      final challenge = await _postJson({'cmd': 'login'});
+      final challengeSession = challenge['session'] as String?;
+      if (challengeSession == null || challengeSession.isEmpty) {
+        _lastError = 'Server did not return a login challenge.';
+        return false;
+      }
+
+      // Step 2: MD5(username:session:password)
+      final raw = '$_username:$challengeSession:$_password';
+      final md5Hex = md5.convert(utf8.encode(raw)).toString();
+
+      final loginResp = await _postJson({
+        'cmd': 'login',
+        'session': challengeSession,
+        'response': md5Hex,
+      });
+
+      final result = loginResp['result'] as String?;
+      if (result == 'success') {
+        _session = (loginResp['session'] as String?) ?? challengeSession;
+        final data = loginResp['data'];
+        if (data is Map<String, dynamic>) {
+          final sysName = (data['system name'] as String?)?.trim();
+          if (sysName != null && sysName.isNotEmpty) {
+            _systemName = sysName;
+          }
+          _serverVersion = (data['version'] as String?) ?? '';
+        }
+        _consecutiveFailures = 0;
+        _nextReconnectAllowedAt = DateTime.fromMillisecondsSinceEpoch(0);
+        _lastError = null;
+        return true;
+      }
+
+      final failMsg = (loginResp['data'] is Map && (loginResp['data'] as Map)['reason'] != null)
+          ? (loginResp['data'] as Map)['reason'].toString()
+          : 'Invalid username or password.';
+      _lastError = failMsg;
+      _session = null;
+      return false;
+    } on SocketException catch (e) {
+      _session = null;
+      final isReset = e.message.toLowerCase().contains('reset') || e.message.toLowerCase().contains('closed');
+      _scheduleBackoff(forciblyClosed: isReset);
+      _lastError = isReset
+          ? 'Blue Iris closed the connection. Check Blue Iris Status → Connections for a blocked IP.'
+          : 'Cannot reach Blue Iris server (${e.message}).';
+      return false;
+    } on TimeoutException {
+      _session = null;
+      _scheduleBackoff(forciblyClosed: false);
+      _lastError = 'Connection timed out reaching $_baseUrl.';
+      return false;
+    } catch (e) {
+      _session = null;
+      _scheduleBackoff(forciblyClosed: false);
+      _lastError = 'Sign-in failed: $e';
+      return false;
+    }
+  }
+
+  Future<bool> keepAlive() async {
+    if (_baseUrl.isEmpty || isBackingOff) return false;
+    final cur = _session;
+    if (cur != null && cur.isNotEmpty) {
+      try {
+        final resp = await _postJson({'cmd': 'status', 'session': cur});
+        if (resp['result'] == 'success') {
+          _consecutiveFailures = 0;
+          return true;
+        }
+      } catch (_) {
+        // Fall through to clean re-authenticate
+      }
+    }
+    return authenticate();
+  }
+
+  Future<List<CameraInfo>> getCameras() async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return const [];
+
+    try {
+      final resp = await _postJson({'cmd': 'camlist', 'session': cur});
+      final data = resp['data'];
+      if (data is! List) return const [];
+
+      final list = <CameraInfo>[];
+      for (final item in data) {
+        if (item is! Map<String, dynamic>) continue;
+        final id = (item['optionValue'] as String?) ?? '';
+        var name = (item['optionDisplay'] as String?) ?? '';
+
+        if (id.isEmpty || id == 'index') continue;
+        final isCycle = id.startsWith('@');
+        if (!isCycle) {
+          if (name.startsWith('+')) continue;
+          if (item['group'] is List) continue;
+        } else {
+          final clean = name.replaceFirst(RegExp(r'^[@+\s]+'), '');
+          name = clean.isEmpty ? 'Cycle: ${id.substring(1)}' : clean;
+        }
+
+        if (item['isEnabled'] == false) continue;
+
+        final online = item['isOnline'] == true;
+        final noSignal = item['isNoSignal'] == true;
+        final recording = item['isRecording'] == true || item['manrec'] == true;
+        final ptz = item['ptz'] == true || item['ptzSupported'] == true;
+        final width = (item['width'] as num?)?.toInt() ?? 0;
+        final height = (item['height'] as num?)?.toInt() ?? 0;
+
+        list.add(CameraInfo(
+          id: id,
+          name: name.isEmpty ? id : name,
+          isOnline: online || isCycle,
+          isNoSignal: noSignal,
+          isRecording: recording,
+          isPtzSupported: ptz && !isCycle,
+          width: width,
+          height: height,
+        ));
+      }
+      return list;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<Map<String, AiAlertInfo>> getRecentAiDetections({int lookbackSeconds = 18}) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return const {};
+
+    try {
+      final cutoffSec = (DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000) - lookbackSeconds;
+      final resp = await _postJson({
+        'cmd': 'alertlist',
+        'session': cur,
+        'camera': 'index',
+        'startdate': cutoffSec,
+      });
+      final data = resp['data'];
+      if (data is! List) return const {};
+
+      final map = <String, AiAlertInfo>{};
+      for (final item in data) {
+        if (item is! Map<String, dynamic>) continue;
+        final camId = (item['camera'] as String?) ?? '';
+        if (camId.isEmpty) continue;
+        final dateSec = (item['date'] as num?)?.toInt() ?? 0;
+        if (dateSec < cutoffSec) continue;
+
+        final memo = item['memo'] as String?;
+        final plate = item['plate'] as String?;
+        final parsed = AiMemoParser.parse(
+          memo,
+          plate: plate,
+          timestampUtc: DateTime.fromMillisecondsSinceEpoch(dateSec * 1000, isUtc: true),
+        );
+        if (parsed != null) {
+          final existing = map[camId];
+          if (existing == null || parsed.timestampUtc.isAfter(existing.timestampUtc)) {
+            map[camId] = parsed;
+          }
+        }
+      }
+      return map;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Hardware PTZ command (`cmd: "ptz"`).
+  /// Button: 0=Left, 1=Right, 2=Up, 3=Down, 4=Home, 5=ZoomIn, 6=ZoomOut,
+  /// 7=UpLeft, 8=UpRight, 9=DownLeft, 10=DownRight, 11=FocusNear, 12=FocusFar, 101..120=Preset 1..20.
+  /// upDown: 0=step/preset, 1=press-and-hold start, 2=release stop.
+  Future<bool> sendPtzCommand(String cameraId, int button, {int upDown = 0}) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return false;
+    try {
+      final resp = await _postJson({
+        'cmd': 'ptz',
+        'session': cur,
+        'camera': cameraId,
+        'button': button,
+        'updown': upDown,
+      });
+      return resp['result'] == 'success';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Builds aspect-preserving Blue Iris `/video/{cam}/2.0` binary H.264/HEVC stream URL.
+  /// Automatically uses sub-streams (`&decode=-1`) in grid/cellular views and full main stream in Solo HD/4K.
+  String buildRealtimeVideoUrl(
+    CameraInfo camera, {
+    required VideoQuality quality,
+    required String opaqueId,
+    required bool isGrid,
+    required bool isCellular,
+  }) {
+    final s = _session ?? '';
+    final id = Uri.encodeComponent(camera.id);
+    final base = '$_baseUrl/video/$id/2.0?session=$s&opaque=$opaqueId&audio=0&stream=0&extend=2&d2w=0';
+
+    VideoQuality effective = quality;
+    if (effective == VideoQuality.auto) {
+      if (isGrid) {
+        effective = isCellular ? VideoQuality.q360p : VideoQuality.q480p;
+      } else {
+        effective = isCellular ? VideoQuality.q720p : camera.nativeBestQuality;
+      }
+    }
+
+    final (boxW, boxH, qVal, kbps, gop, extra) = switch (effective) {
+      VideoQuality.q2160p => (3840, 2160, 21, 6500, 60, '&decode=1'),
+      VideoQuality.q1440p => (2560, 1440, 22, 4200, 60, '&decode=1'),
+      VideoQuality.q1080p => (1920, 1080, 22, 2800, 60, isGrid ? '&decode=-1' : ''),
+      VideoQuality.q720p => (1280, 720, 23, 1400, 45, isGrid ? '&decode=-1' : ''),
+      VideoQuality.q480p => (856, 480, 24, 700, 30, '&decode=-1'),
+      VideoQuality.q360p => (640, 360, 27, 350, 30, '&decode=-1'),
+      VideoQuality.auto => (856, 480, 24, 700, 30, '&decode=-1'),
+    };
+
+    final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
+    return '$base&w=$w&h=$h&q=$qVal&kbps=$kbps&gop=$gop&zfl=1&preset=1$extra';
+  }
+
+  String buildCompositorImageUrl(CameraInfo camera) {
+    final id = Uri.encodeComponent(camera.id);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    return '$_baseUrl/image/$id?session=${_session ?? ''}&q=85&t=$ts';
+  }
+
+  static (int, int) _computeAspectPreservingSize(CameraInfo cam, int boxW, int boxH) {
+    if (cam.width < 120 || cam.height < 90) {
+      return (boxW & ~7, boxH & ~7);
+    }
+    if ((cam.width < cam.height) != (boxW < boxH)) {
+      final tmp = boxW;
+      boxW = boxH;
+      boxH = tmp;
+    }
+    final scale = (boxW / cam.width < boxH / cam.height ? boxW / cam.width : boxH / cam.height).clamp(0.0, 1.0);
+    final outW = (((cam.width * scale).round() + 3) & ~7).clamp(160, 3840);
+    final outH = (((cam.height * scale).round() + 3) & ~7).clamp(120, 2160);
+    return (outW, outH);
+  }
+
+  Future<Map<String, dynamic>> _postJson(Map<String, dynamic> body) async {
+    final uri = Uri.parse('$_baseUrl/json');
+    final req = await _http.postUrl(uri).timeout(const Duration(seconds: 6));
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.userAgentHeader, browserUserAgent);
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json, text/javascript, text/plain, */*; q=0.01');
+    req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    req.headers.set('X-Requested-With', 'XMLHttpRequest');
+    req.headers.contentType = ContentType.json;
+
+    req.add(utf8.encode(jsonEncode(body)));
+    final resp = await req.close().timeout(const Duration(seconds: 7));
+    final text = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+    if (text.isEmpty) {
+      throw const SocketException('Connection reset by peer (empty response)');
+    }
+    final decoded = jsonDecode(text);
+    if (decoded is Map<String, dynamic>) return decoded;
+    throw const FormatException('Unexpected JSON response');
+  }
+
+  Future<bool> _probeTcp(String host, int port, Duration timeout) async {
+    try {
+      final sock = await Socket.connect(host, port, timeout: timeout);
+      sock.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _scheduleBackoff({required bool forciblyClosed}) {
+    _consecutiveFailures++;
+    final sec = forciblyClosed
+        ? switch (_consecutiveFailures) {
+            1 => 4,
+            2 => 10,
+            3 => 30,
+            4 => 90,
+            _ => 240,
+          }
+        : (2 << (_consecutiveFailures - 1).clamp(0, 5)).clamp(2, 60);
+    _nextReconnectAllowedAt = DateTime.now().add(Duration(seconds: sec));
+  }
+
+  void clearSession() {
+    _session = null;
+  }
+
+  void dispose() {
+    _http.close(force: true);
+  }
+}

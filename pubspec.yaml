@@ -1,0 +1,30 @@
+name: signal_direct_mobile
+description: Signal Direct Camera Viewer — High-performance native hardware-decoded Blue Iris mobile viewer for iOS & Android.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  crypto: ^3.0.6
+  flutter_secure_storage: ^9.2.2
+  shared_preferences: ^2.3.2
+  connectivity_plus: ^6.1.0
+  local_auth: ^2.3.0
+  wakelock_plus: ^1.2.8
+  visibility_detector: ^0.4.0+2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon-1024.png
+    - assets/logo-dark.png
