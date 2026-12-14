@@ -138,7 +138,7 @@ class BlueIrisStreamPlugin(
                 if (name.startsWith("omx.google.") || name.startsWith("c2.android.")) continue
                 if (info.supportedTypes.any { it.equals("video/avc", ignoreCase = true) }) {
                     val caps = info.getCapabilitiesForType("video/avc")
-                    if (caps.maxSupportedInstances > 0) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && caps.maxSupportedInstances > 0) {
                         best = caps.maxSupportedInstances.coerceIn(4, 16)
                         break
                     }
@@ -396,12 +396,17 @@ class BlueIrisStreamPlugin(
                     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     if (bmp != null) {
                         producer.setSize(bmp.width, bmp.height)
-                        val canvas = producer.surface.lockHardwareCanvas()
+                        val surface = producer.surface
+                        val canvas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            surface.lockHardwareCanvas()
+                        } else {
+                            surface.lockCanvas(null)
+                        }
                         try {
                             canvas.drawColor(Color.BLACK)
                             canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
                         } finally {
-                            producer.surface.unlockCanvasAndPost(canvas)
+                            surface.unlockCanvasAndPost(canvas)
                         }
                         if (!gotAny) {
                             gotAny = true
