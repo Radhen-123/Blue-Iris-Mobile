@@ -49,6 +49,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
   bool _audioListening = false;
   bool _talking = false;
+  bool _talkPointerDown = false;
   bool _resumeAudioAfterTalk = false;
   bool _pausedPoolForTimeline = false;
   int _soloStreamEpoch = 0;
@@ -151,6 +152,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   }
 
   Future<void> _startTalkback() async {
+    _talkPointerDown = true;
     if (_talking) return;
     HapticFeedback.mediumImpact();
     _hudTimer?.cancel();
@@ -158,6 +160,11 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     _resumeAudioAfterTalk = _audioListening;
     if (_audioListening) {
       await NativeStreamBridge.stopAudioListen();
+    }
+
+    if (!_talkPointerDown || !mounted) {
+      await _restoreAudioIfNeeded();
+      return;
     }
 
     setState(() => _talking = true);
@@ -168,6 +175,13 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     );
 
     if (!mounted) return;
+    // If the user released their finger while the permission dialog or native start was in flight,
+    // stop immediately so Hold-to-Talk NEVER gets stuck in "Talking..."!
+    if (!_talkPointerDown) {
+      await _stopTalkback();
+      return;
+    }
+
     if (res != 'ok') {
       setState(() => _talking = false);
       if (res == 'denied') {
@@ -178,21 +192,11 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
           ),
         );
       }
-      if (_resumeAudioAfterTalk) {
-        _resumeAudioAfterTalk = false;
-        await NativeStreamBridge.startAudioListen(
-          url: widget.client.buildAudioListenUrl(_currentCamera),
-          userAgent: BlueIrisClient.browserUserAgent,
-        );
-      }
+      await _restoreAudioIfNeeded();
     }
   }
 
-  Future<void> _stopTalkback() async {
-    if (!_talking) return;
-    HapticFeedback.lightImpact();
-    setState(() => _talking = false);
-    await NativeStreamBridge.stopTalkback();
+  Future<void> _restoreAudioIfNeeded() async {
     if (_resumeAudioAfterTalk && mounted) {
       _resumeAudioAfterTalk = false;
       await NativeStreamBridge.startAudioListen(
@@ -200,6 +204,15 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
         userAgent: BlueIrisClient.browserUserAgent,
       );
     }
+  }
+
+  Future<void> _stopTalkback() async {
+    _talkPointerDown = false;
+    if (!_talking) return;
+    HapticFeedback.lightImpact();
+    setState(() => _talking = false);
+    await NativeStreamBridge.stopTalkback();
+    await _restoreAudioIfNeeded();
     _scheduleHudHide();
   }
 
@@ -482,20 +495,11 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                           onTap: _toggleAudioListen,
                         ),
                         const SizedBox(width: 10),
-                        GestureDetector(
-                          onLongPressStart: (_) => _startTalkback(),
-                          onLongPressEnd: (_) => _stopTalkback(),
-                          onLongPressCancel: _stopTalkback,
-                          onTap: () {
-                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Press and hold Talk to speak through the camera.'),
-                                duration: Duration(seconds: 2),
-                                behavior: SnackBarBehavior.floating,
-                              ),
-                            );
-                          },
+                        Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: (_) => _startTalkback(),
+                          onPointerUp: (_) => _stopTalkback(),
+                          onPointerCancel: (_) => _stopTalkback(),
                           child: AnimatedContainer(
                             duration: const Duration(milliseconds: 140),
                             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),

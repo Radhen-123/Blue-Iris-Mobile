@@ -88,7 +88,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+    // Only release hardware decoders on `paused` (actual background/lock), NOT `inactive`
+    // (which fires for system permission dialogs like Microphone access and would black-screen Solo!).
+    if (state == AppLifecycleState.paused) {
       if (_appActive) {
         setState(() => _appActive = false);
         LiveStreamPool.instance.disposeAll();
