@@ -71,6 +71,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
 
   bool _landscapeHudVisible = true;
   Timer? _hudHideTimer;
+  DateTime _lastGapSkipAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   static DateTime _todayLocal() {
     final n = DateTime.now();
@@ -130,8 +131,9 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     } else if (ev.type == 'frameUtc' && ev.frameUtcMs != null && !_isDragging) {
       final utc = ev.frameUtcMs!.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
       if ((utc - _playheadUtcMs).abs() >= 150) {
-        _playheadUtcMs = utc; // Always locked 100% to the real decoded Blue Iris frame!
+        _playheadUtcMs = utc; // Always locked 100% to the real rendered Blue Iris output frame!
       }
+      _skipNonMotionGapIfNeeded(utc);
     } else if (ev.type == 'eof') {
       // Blue Iris finished streaming this clip — advance to next event/segment if Skip Gaps is ON, else pause cleanly
       if (_motionOnly) {
@@ -153,6 +155,28 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       if (e.utcMs > utcMs) return e;
     }
     return null;
+  }
+
+  /// Blue Iris's `&skipdeadair=1` only skips between separate BVR files — inside a combined BVR file
+  /// it dims/freezes the video during non-motion gaps. When Skip Gaps is ON, jump cleanly across
+  /// those non-motion gaps straight to Blue Iris's next recorded event.
+  void _skipNonMotionGapIfNeeded(int renderedUtcMs) {
+    if (!_motionOnly || !_isPlaying || _isDragging || _timeline.events.isEmpty) return;
+    if (DateTime.now().difference(_lastGapSkipAt).inMilliseconds < 3000) return;
+
+    // If we are inside any Blue Iris event (with a small 4s tail grace), keep playing verbatim.
+    for (final ev in _timeline.events) {
+      if (renderedUtcMs >= ev.utcMs - 5000 && renderedUtcMs <= ev.endUtcMs + 4000) {
+        return;
+      }
+    }
+
+    // We are in a dimmed non-motion gap — jump straight to the next event reported by Blue Iris!
+    final nextEv = _findNextEventAfter(renderedUtcMs + 1000);
+    if (nextEv != null) {
+      _lastGapSkipAt = DateTime.now();
+      _seekToUtcMs(nextEv.utcMs, autoPlay: true);
+    }
   }
 
   Future<void> _loadDay(DateTime localDay) async {
@@ -194,6 +218,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   Future<void> _seekToUtcMs(int utcMs, {bool? autoPlay}) async {
     final target = utcMs.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
     final playing = autoPlay ?? _isPlaying;
+    _lastGapSkipAt = DateTime.now();
 
     setState(() {
       _playheadUtcMs = target;

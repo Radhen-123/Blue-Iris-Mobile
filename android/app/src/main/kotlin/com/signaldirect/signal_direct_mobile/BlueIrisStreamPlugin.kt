@@ -467,11 +467,14 @@ class BlueIrisStreamPlugin(
                                             conn.readTimeout = 15000
                                             emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Live"))
                                         }
-                                        if (isTimelineStream && hasValidUtc) {
-                                            val nowW = System.currentTimeMillis()
-                                            if (nowW - lastReportedUtcWallMs >= 200L) {
-                                                lastReportedUtcWallMs = nowW
-                                                emitEvent(mapOf("streamId" to streamId, "type" to "frameUtc", "utcMs" to frameUtcMs))
+                                        if (isTimelineStream) {
+                                            val renderedUtcMs = bufferInfo.presentationTimeUs / 1000L
+                                            if (renderedUtcMs in 946_684_800_000L..4_102_444_800_000L) {
+                                                val nowW = System.currentTimeMillis()
+                                                if (nowW - lastReportedUtcWallMs >= 200L) {
+                                                    lastReportedUtcWallMs = nowW
+                                                    emitEvent(mapOf("streamId" to streamId, "type" to "frameUtc", "utcMs" to renderedUtcMs))
+                                                }
                                             }
                                         }
                                     }
