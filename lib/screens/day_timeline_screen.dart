@@ -158,6 +158,32 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     }
   }
 
+  static const int _preRecordMs = 10000; // Preserve up to 10s pre-trigger buffer before each motion event
+  static const int _postRecordMs = 10000; // Preserve up to 10s post-trigger buffer after each motion event
+
+  /// Returns the effective start timestamp for an event, preserving Blue Iris's pre-record buffer
+  /// (clamped to the actual recorded segment containing this event so we never land in unrecorded air).
+  int _eventStartWithPreRecord(TimelineEvent ev, DayTimelineData data) {
+    final desired = (ev.utcMs - _preRecordMs).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
+    for (final seg in data.segments) {
+      if (ev.utcMs >= seg.startUtcMs - 2000 && ev.utcMs <= seg.endUtcMs + 2000) {
+        return desired.clamp(seg.startUtcMs, ev.utcMs);
+      }
+    }
+    return desired;
+  }
+
+  /// Returns the effective end timestamp for an event, preserving Blue Iris's post-record tail.
+  int _eventEndWithPostRecord(TimelineEvent ev, DayTimelineData data) {
+    final desired = (ev.endUtcMs + _postRecordMs).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
+    for (final seg in data.segments) {
+      if (ev.endUtcMs >= seg.startUtcMs - 2000 && ev.endUtcMs <= seg.endUtcMs + 2000) {
+        return desired.clamp(ev.endUtcMs, seg.endUtcMs);
+      }
+    }
+    return desired;
+  }
+
   void _checkMotionOnlyAutoSkip(int currentUtcMs) {
     if (!_motionOnly || !_isPlaying || _isDragging) return;
     final events = _timeline.events;
@@ -165,14 +191,16 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (DateTime.now().difference(_lastAutoSkipAt).inMilliseconds < 2500) return;
 
     for (final ev in events) {
-      if (currentUtcMs >= ev.utcMs - 4000 && currentUtcMs <= ev.endUtcMs + 3000) {
-        return;
+      final startWin = _eventStartWithPreRecord(ev, _timeline) - 1500;
+      final endWin = _eventEndWithPostRecord(ev, _timeline) + 1500;
+      if (currentUtcMs >= startWin && currentUtcMs <= endWin) {
+        return; // Inside pre-record, active motion, or post-record window — keep playing!
       }
     }
     for (final ev in events) {
       if (ev.utcMs > currentUtcMs + 1000) {
         _lastAutoSkipAt = DateTime.now();
-        _seekToUtcMs(ev.utcMs - 2000, autoPlay: true, snapToMotion: false);
+        _seekToUtcMs(_eventStartWithPreRecord(ev, _timeline), autoPlay: true, snapToMotion: false);
         return;
       }
     }
@@ -182,7 +210,9 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (!_motionOnly || _timeline.events.isEmpty) return utcMs;
     final events = _timeline.events;
     for (final ev in events) {
-      if (utcMs >= ev.utcMs - 3000 && utcMs <= ev.endUtcMs + 3000) {
+      final startWin = _eventStartWithPreRecord(ev, _timeline);
+      final endWin = _eventEndWithPostRecord(ev, _timeline);
+      if (utcMs >= startWin && utcMs <= endWin) {
         return utcMs;
       }
     }
@@ -195,7 +225,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
         nearest = ev;
       }
     }
-    return (nearest.utcMs - 2000).clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
+    return _eventStartWithPreRecord(nearest, _timeline);
   }
 
   Future<void> _loadDay(DateTime localDay) async {
@@ -211,7 +241,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
 
     int initialTarget;
     if (data.events.isNotEmpty) {
-      initialTarget = (data.events.last.utcMs - 2500).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
+      initialTarget = _eventStartWithPreRecord(data.events.last, data);
     } else if (data.latestRecordedUtcMs != null) {
       initialTarget = (data.latestRecordedUtcMs! - 15000).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
     } else {
@@ -311,7 +341,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       }
     }
     if (target != null) {
-      _seekToUtcMs(target.utcMs - 2000, autoPlay: true, snapToMotion: false);
+      _seekToUtcMs(_eventStartWithPreRecord(target, _timeline), autoPlay: true, snapToMotion: false);
     }
   }
 
@@ -320,14 +350,110 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _seekToUtcMs(_playheadUtcMs, autoPlay: !_isPlaying, snapToMotion: false);
   }
 
-  void _cycleSpeed() {
+  void _selectSpeed(int speedPct) {
+    if (speedPct == _speedPct) return;
     HapticFeedback.selectionClick();
-    final idx = _speedChoices.indexOf(_speedPct);
-    final next = _speedChoices[(idx + 1) % _speedChoices.length];
-    setState(() => _speedPct = next);
+    setState(() => _speedPct = speedPct);
     if (_isPlaying) {
       _seekToUtcMs(_playheadUtcMs, autoPlay: true, snapToMotion: false);
     }
+  }
+
+  Widget _buildSpeedDropdown({required bool isDark, required Color onSurface, required Color bg, required Color border, bool glass = false}) {
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
+    final chip = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+      decoration: BoxDecoration(
+        color: glass
+            ? (_speedPct != 100 ? const Color(0xFFDC2626).withValues(alpha: 0.3) : const Color(0xCC141822))
+            : (_speedPct != 100
+                ? const Color(0xFFDC2626).withValues(alpha: isDark ? 0.25 : 0.14)
+                : bg),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: _speedPct != 100 ? const Color(0xFFDC2626) : (glass ? const Color(0xFF333B4E) : border),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '${_formatSpeed(_speedPct)} ▾',
+            style: TextStyle(
+              color: glass
+                  ? Colors.white
+                  : (_speedPct != 100 ? const Color(0xFFDC2626) : onSurface),
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (isIos) {
+      return GestureDetector(
+        onTap: () {
+          showCupertinoModalPopup<void>(
+            context: context,
+            builder: (ctx) => CupertinoActionSheet(
+              title: const Text('Playback Speed'),
+              actions: [
+                for (final sp in _speedChoices)
+                  CupertinoActionSheetAction(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      _selectSpeed(sp);
+                    },
+                    child: Text(
+                      sp == _speedPct ? '✓ ${_formatSpeed(sp)}' : _formatSpeed(sp),
+                      style: TextStyle(
+                        color: sp == _speedPct ? const Color(0xFFDC2626) : null,
+                        fontWeight: sp == _speedPct ? FontWeight.w700 : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+              ],
+              cancelButton: CupertinoActionSheetAction(
+                isDefaultAction: true,
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
+              ),
+            ),
+          );
+        },
+        child: chip,
+      );
+    }
+
+    return PopupMenuButton<int>(
+      color: isDark ? const Color(0xFF141821) : Colors.white,
+      onSelected: _selectSpeed,
+      itemBuilder: (_) => [
+        for (final sp in _speedChoices)
+          PopupMenuItem<int>(
+            value: sp,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  child: sp == _speedPct
+                      ? const Icon(Icons.check, size: 16, color: Color(0xFFDC2626))
+                      : null,
+                ),
+                Text(
+                  _formatSpeed(sp),
+                  style: TextStyle(
+                    color: sp == _speedPct ? const Color(0xFFDC2626) : onSurface,
+                    fontWeight: sp == _speedPct ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: chip,
+    );
   }
 
   void _stepDay(int deltaDays) {
@@ -544,14 +670,12 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                           icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 22),
                         ),
                         const Spacer(),
-                        _glassChip(
-                          label: _formatSpeed(_speedPct),
-                          active: _speedPct != 100,
-                          activeColor: const Color(0xFFDC2626),
-                          onTap: () {
-                            _cycleSpeed();
-                            _scheduleLandscapeHudHide();
-                          },
+                        _buildSpeedDropdown(
+                          isDark: true,
+                          onSurface: Colors.white,
+                          bg: const Color(0xCC141822),
+                          border: const Color(0xFF333B4E),
+                          glass: true,
                         ),
                       ],
                     ),
@@ -843,29 +967,12 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         onTap: isToday ? null : () => _stepDay(1),
                       ),
                       const Spacer(),
-                      // Compact 1-tap speed toggle pill (cycles 0.5x / 1x / 2x / 4x / 8x)
-                      GestureDetector(
-                        onTap: _cycleSpeed,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: _speedPct != 100
-                                ? const Color(0xFFDC2626).withValues(alpha: isDark ? 0.25 : 0.14)
-                                : cardBg,
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(
-                              color: _speedPct != 100 ? const Color(0xFFDC2626) : borderColor,
-                            ),
-                          ),
-                          child: Text(
-                            'Speed ${_formatSpeed(_speedPct)}',
-                            style: TextStyle(
-                              color: _speedPct != 100 ? const Color(0xFFDC2626) : onSurface,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
+                      // Playback speed dropdown (0.5x / 1x / 2x / 4x / 8x)
+                      _buildSpeedDropdown(
+                        isDark: isDark,
+                        onSurface: onSurface,
+                        bg: cardBg,
+                        border: borderColor,
                       ),
                     ],
                   ),

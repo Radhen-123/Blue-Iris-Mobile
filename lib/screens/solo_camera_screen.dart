@@ -372,16 +372,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                           ],
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: _hudChip(
-                          'Timeline',
-                          icon: defaultTargetPlatform == TargetPlatform.iOS
-                              ? CupertinoIcons.clock
-                              : Icons.history_rounded,
-                          onTap: _openDayTimeline,
-                        ),
-                      ),
                       if (defaultTargetPlatform == TargetPlatform.iOS)
                         _hudChip(
                           '${_selectedQuality.label} ▾',
@@ -534,26 +524,14 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                           ),
                         ),
                         const SizedBox(width: 10),
-                        GestureDetector(
-                          onTap: _toggleDoubleTapZoom,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                            decoration: BoxDecoration(
-                              color: _isZoomed ? const Color(0xFF0284C7).withValues(alpha: 0.25) : const Color(0xFF1B202D),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(
-                                color: _isZoomed ? const Color(0xFF38BDF8) : const Color(0xFF333B4E),
-                              ),
-                            ),
-                            child: Text(
-                              '${_currentScale.toStringAsFixed(1)}×',
-                              style: TextStyle(
-                                color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
+                        _circleDockIcon(
+                          icon: defaultTargetPlatform == TargetPlatform.iOS
+                              ? CupertinoIcons.clock
+                              : Icons.history_rounded,
+                          active: false,
+                          activeColor: const Color(0xFFDC2626),
+                          tooltip: 'Day Timeline Playback',
+                          onTap: _openDayTimeline,
                         ),
                         if (cam.isPtzSupported) ...[
                           const SizedBox(width: 10),
