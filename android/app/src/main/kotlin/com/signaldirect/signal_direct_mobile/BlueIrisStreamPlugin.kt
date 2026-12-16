@@ -263,6 +263,9 @@ class BlueIrisStreamPlugin(
         private fun streamBinaryVideoOnce(urlStr: String): Pair<Boolean, Boolean> {
             var conn: HttpURLConnection? = null
             var codec: MediaCodec? = null
+            var audioTrack: AudioTrack? = null
+            var aacCodec: MediaCodec? = null
+            val aacBufInfo = MediaCodec.BufferInfo()
             var gotFrame = false
             var switchToCompositor = false
 
@@ -292,10 +295,21 @@ class BlueIrisStreamPlugin(
                 }
 
                 var mime = MediaFormat.MIMETYPE_VIDEO_AVC
+                var streamAudioSampleRate = 8000
+                var streamAudioChannels = 1
                 val hdrLen = startHdr[5].toInt() and 0xFF
                 if (hdrLen > 0) {
                     val infoHdr = ByteArray(hdrLen)
                     readExact(input, infoHdr, hdrLen)
+                    if (hdrLen >= 14) {
+                        val sr = ((infoHdr[8].toInt() and 0xFF) shl 24) or
+                            ((infoHdr[9].toInt() and 0xFF) shl 16) or
+                            ((infoHdr[10].toInt() and 0xFF) shl 8) or
+                            (infoHdr[11].toInt() and 0xFF)
+                        if (sr in 8000..48000) streamAudioSampleRate = sr
+                        val ch = infoHdr[12].toInt() and 0xFF
+                        if (ch in 1..2) streamAudioChannels = ch
+                    }
                     if (hdrLen >= 20) {
                         val fourcc = String(infoHdr, 16, 4, Charsets.US_ASCII).uppercase()
                         if (fourcc == "HEVC" || fourcc == "H265" || fourcc == "HVC1") {
@@ -305,6 +319,8 @@ class BlueIrisStreamPlugin(
                         }
                     }
                 }
+                val streamAudioEnabled = urlStr.contains("audio=1")
+                var audioBuf = ByteArray(8192)
 
                 val blockHdr = ByteArray(5)
                 val videoHdr = ByteArray(18)
@@ -451,11 +467,75 @@ class BlueIrisStreamPlugin(
                                 }
                             }
                         }
-                        1 -> { // Audio block (skip in Phase 1)
+                        1 -> { // Embedded Audio block (recorded /time/ & live stream audio when audio=1)
                             readExact(input, audioHdr, 4)
                             val audioBytes = readIntBE(audioHdr, 0)
                             if (audioBytes < 0 || audioBytes > 2_000_000) break
-                            if (audioBytes > 0) skipExact(input, audioBytes)
+                            if (audioBytes > 0) {
+                                if (!streamAudioEnabled) {
+                                    skipExact(input, audioBytes)
+                                } else {
+                                    if (audioBuf.size < audioBytes) audioBuf = ByteArray(audioBytes)
+                                    readExact(input, audioBuf, audioBytes)
+                                    val isAdtsAac = audioBytes >= 7 &&
+                                        (audioBuf[0].toInt() and 0xFF) == 0xFF &&
+                                        (audioBuf[1].toInt() and 0xF0) == 0xF0
+
+                                    if (isAdtsAac) {
+                                        val adtsSrIdx = (audioBuf[2].toInt() and 0x3C) shr 2
+                                        val adtsSrTable = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+                                        val sr = if (adtsSrIdx in adtsSrTable.indices) adtsSrTable[adtsSrIdx] else streamAudioSampleRate
+                                        val ch = ((((audioBuf[2].toInt() and 0x01) shl 2) or ((audioBuf[3].toInt() and 0xC0) shr 6))).coerceIn(1, 2)
+                                        if (aacCodec == null) {
+                                            try {
+                                                val ac = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                                                val afmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, ch)
+                                                afmt.setInteger(MediaFormat.KEY_IS_ADTS, 1)
+                                                val profile = ((audioBuf[2].toInt() and 0xC0) shr 6) + 1
+                                                val csd0 = byteArrayOf(
+                                                    ((profile shl 3) or (adtsSrIdx shr 1)).toByte(),
+                                                    (((adtsSrIdx and 1) shl 7) or (ch shl 3)).toByte()
+                                                )
+                                                afmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                                                ac.configure(afmt, null, null, 0)
+                                                ac.start()
+                                                aacCodec = ac
+                                            } catch (_: Throwable) {}
+                                        }
+                                        val ac = aacCodec
+                                        if (ac != null) {
+                                            val inI = ac.dequeueInputBuffer(5000)
+                                            if (inI >= 0) {
+                                                val ib = ac.getInputBuffer(inI)
+                                                ib?.clear()
+                                                ib?.put(audioBuf, 0, audioBytes)
+                                                ac.queueInputBuffer(inI, 0, audioBytes, System.nanoTime() / 1000L, 0)
+                                            }
+                                            var outI = ac.dequeueOutputBuffer(aacBufInfo, 0)
+                                            while (outI >= 0) {
+                                                val ob = ac.getOutputBuffer(outI)
+                                                if (ob != null && aacBufInfo.size > 0) {
+                                                    if (audioTrack == null) {
+                                                        audioTrack = createStreamAudioTrack(sr, ch)
+                                                    }
+                                                    val pcm = ByteArray(aacBufInfo.size)
+                                                    ob.position(aacBufInfo.offset)
+                                                    ob.get(pcm)
+                                                    audioTrack?.write(pcm, 0, pcm.size)
+                                                }
+                                                ac.releaseOutputBuffer(outI, false)
+                                                outI = ac.dequeueOutputBuffer(aacBufInfo, 0)
+                                            }
+                                        }
+                                    } else {
+                                        // Raw 16-bit LE PCM from Blue Iris
+                                        if (audioTrack == null) {
+                                            audioTrack = createStreamAudioTrack(streamAudioSampleRate, streamAudioChannels)
+                                        }
+                                        audioTrack?.write(audioBuf, 0, audioBytes)
+                                    }
+                                }
+                            }
                         }
                         2 -> { // Status & Telemetry flags
                             readExact(input, statusLen, 1)
@@ -501,6 +581,10 @@ class BlueIrisStreamPlugin(
             } finally {
                 try { codec?.stop() } catch (_: Throwable) {}
                 try { codec?.release() } catch (_: Throwable) {}
+                try { aacCodec?.stop() } catch (_: Throwable) {}
+                try { aacCodec?.release() } catch (_: Throwable) {}
+                try { audioTrack?.pause() } catch (_: Throwable) {}
+                try { audioTrack?.release() } catch (_: Throwable) {}
                 try { conn?.disconnect() } catch (_: Throwable) {}
                 activeConnection = null
             }
@@ -603,6 +687,34 @@ class BlueIrisStreamPlugin(
                 v = v or ((b[off + i].toLong() and 0xFFL) shl (i * 8))
             }
             return v
+        }
+
+        private fun createStreamAudioTrack(sampleRate: Int, channels: Int): AudioTrack? {
+            return try {
+                val chMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+                val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                    .coerceAtLeast(2048)
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(chMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                    .also { it.play() }
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         private fun parseSpeedScale(url: String): Double {

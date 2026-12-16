@@ -541,6 +541,7 @@ class BlueIrisClient {
     required String opaqueId,
     required bool isCellular,
     bool skipDeadAir = true,
+    bool enableAudio = false,
   }) {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
@@ -550,8 +551,9 @@ class BlueIrisClient {
     final qVal = isCellular ? 30 : 28;
     final kbps = isCellular ? 750 : 1400;
     final skipArg = skipDeadAir ? '&skipdeadair=1' : '&skipdeadair=0';
+    final audioArg = (enableAudio && clampedSpeed == 100) ? '1' : '0';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
-    return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=0&stream=0'
+    return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=$audioArg&stream=0'
         '&d2w=0&decode=1&q=$qVal&w=$w&h=$h&kbps=$kbps&gop=30&preset=1&speed=$clampedSpeed$skipArg&extend=2';
   }
 

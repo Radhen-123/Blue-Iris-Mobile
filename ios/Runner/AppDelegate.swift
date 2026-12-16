@@ -217,6 +217,11 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     private var anchorFrameUtcMs: Int64 = 0
     private var anchorWallMs: Double = 0
     private var lastReportedUtcWallMs: Double = 0
+    private var streamAudioSampleRate: Double = 8000
+    private var streamAudioChannels: UInt32 = 1
+    private var streamAudioEngine: AVAudioEngine?
+    private var streamAudioNode: AVAudioPlayerNode?
+    private var streamAudioFormat: AVAudioFormat?
 
     private var formatDesc: CMVideoFormatDescription?
     private var vtSession: VTDecompressionSession?
@@ -293,6 +298,11 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     }
 
     private func teardownDecoder() {
+        streamAudioNode?.stop()
+        streamAudioEngine?.stop()
+        streamAudioNode = nil
+        streamAudioEngine = nil
+        streamAudioFormat = nil
         if let s = vtSession {
             VTDecompressionSessionInvalidate(s)
             vtSession = nil
@@ -427,6 +437,12 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
                 guard rxBuffer.count >= len else { return }
                 let info = rxBuffer.prefix(len)
                 rxBuffer.removeFirst(len)
+                if len >= 14 {
+                    let sr = readUInt32BE(info, offset: 8)
+                    if sr >= 8000 && sr <= 48000 { streamAudioSampleRate = Double(sr) }
+                    let ch = info[info.index(info.startIndex, offsetBy: 12)]
+                    if ch == 1 || ch == 2 { streamAudioChannels = UInt32(ch) }
+                }
                 if len >= 20 {
                     let s = info.index(info.startIndex, offsetBy: 16)
                     let e = info.index(s, offsetBy: 4)
@@ -514,7 +530,11 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
 
             case .waitingAudioPayload(let size):
                 guard rxBuffer.count >= size else { return }
+                let payload = Data(rxBuffer.prefix(size))
                 rxBuffer.removeFirst(size)
+                if currentUrl.contains("audio=1") {
+                    playEmbeddedAudioPacket(payload)
+                }
                 state = .waitingBlockHeader
 
             case .waitingStatusLen:
@@ -836,6 +856,56 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
             v |= UInt64(data[idx]) << UInt64(i * 8)
         }
         return Int64(bitPattern: v)
+    }
+
+    private func playEmbeddedAudioPacket(_ payload: Data) {
+        // Ignore ADTS AAC frames here if unsupported directly; play raw 16-bit LE PCM directly via AVAudioEngine
+        guard payload.count >= 4 else { return }
+        let bytes = [UInt8](payload)
+        if bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0 { return }
+
+        if streamAudioEngine == nil {
+            do {
+                let av = AVAudioSession.sharedInstance()
+                try av.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+                try av.setActive(true)
+            } catch {}
+            let eng = AVAudioEngine()
+            let node = AVAudioPlayerNode()
+            guard let fmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: streamAudioSampleRate,
+                channels: streamAudioChannels,
+                interleaved: false
+            ) else { return }
+            eng.attach(node)
+            eng.connect(node, to: eng.mainMixerNode, format: fmt)
+            do {
+                try eng.start()
+                node.play()
+                streamAudioEngine = eng
+                streamAudioNode = node
+                streamAudioFormat = fmt
+            } catch {
+                return
+            }
+        }
+
+        guard let node = streamAudioNode, let fmt = streamAudioFormat else { return }
+        let ch = Int(streamAudioChannels)
+        let frameCount = payload.count / (2 * ch)
+        guard frameCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frameCount)),
+              let chData = buf.floatChannelData else { return }
+        buf.frameLength = AVAudioFrameCount(frameCount)
+        for f in 0..<frameCount {
+            for c in 0..<ch {
+                let idx = (f * ch + c) * 2
+                let s = Int16(bitPattern: UInt16(bytes[idx]) | (UInt16(bytes[idx + 1]) << 8))
+                chData[c][f] = Float(s) / 32768.0
+            }
+        }
+        node.scheduleBuffer(buf, completionHandler: nil)
     }
 
     private func parseSpeedScale(_ url: String) -> Double {

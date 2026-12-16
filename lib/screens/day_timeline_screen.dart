@@ -67,6 +67,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   bool _isPlaying = true;
   bool _isDragging = false;
   bool _motionOnly = true;
+  bool _audioEnabled = true; // Play recorded audio by default at 1x speed (1-tap mute/unmute)
 
   bool _landscapeHudVisible = true;
   Timer? _hudHideTimer;
@@ -212,6 +213,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       opaqueId: _opaqueId,
       isCellular: widget.isCellular,
       skipDeadAir: _motionOnly,
+      enableAudio: _audioEnabled,
     );
     final fallbackJpeg = widget.client.buildTimelineJpegUrl(widget.camera, target);
 
@@ -273,6 +275,14 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   void _togglePlayPause() {
     HapticFeedback.selectionClick();
     _seekToUtcMs(_playheadUtcMs, autoPlay: !_isPlaying);
+  }
+
+  void _toggleAudio() {
+    HapticFeedback.selectionClick();
+    setState(() => _audioEnabled = !_audioEnabled);
+    if (_isPlaying && _speedPct == 100) {
+      _seekToUtcMs(_playheadUtcMs, autoPlay: true);
+    }
   }
 
   void _selectSpeed(int speedPct) {
@@ -595,6 +605,20 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                           icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 22),
                         ),
                         const Spacer(),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () {
+                            _toggleAudio();
+                            _scheduleLandscapeHudHide();
+                          },
+                          icon: Icon(
+                            _audioEnabled ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                            color: _audioEnabled ? const Color(0xFF10B981) : const Color(0xFF9CA3AF),
+                            size: 20,
+                          ),
+                          tooltip: _audioEnabled ? 'Mute recorded audio' : 'Unmute recorded audio',
+                        ),
+                        const SizedBox(width: 4),
                         _buildSpeedDropdown(
                           isDark: true,
                           onSurface: Colors.white,
@@ -892,6 +916,17 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         onTap: isToday ? null : () => _stepDay(1),
                       ),
                       const Spacer(),
+                      // Recorded audio mute/unmute toggle
+                      _iconCircleBtn(
+                        icon: _audioEnabled ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                        color: _audioEnabled ? const Color(0xFF10B981) : onSurfaceVariant,
+                        bg: _audioEnabled
+                            ? const Color(0xFF10B981).withValues(alpha: isDark ? 0.2 : 0.12)
+                            : cardBg,
+                        border: _audioEnabled ? const Color(0xFF10B981) : borderColor,
+                        onTap: _toggleAudio,
+                      ),
+                      const SizedBox(width: 8),
                       // Playback speed dropdown (0.5x / 1x / 2x / 4x / 8x)
                       _buildSpeedDropdown(
                         isDark: isDark,
