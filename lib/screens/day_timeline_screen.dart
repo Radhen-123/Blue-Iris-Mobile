@@ -73,7 +73,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   Timer? _clockTimer;
   DateTime _lastClockTick = DateTime.now();
   DateTime _lastNativeUtcAt = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime _lastAutoSkipAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   static DateTime _todayLocal() {
     final n = DateTime.now();
@@ -138,7 +137,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       if ((utc - _playheadUtcMs).abs() >= 250) {
         _playheadUtcMs = utc; // Updates ONLY playhead listeners — zero full-screen rebuild!
       }
-      _checkMotionOnlyAutoSkip(utc);
     }
   }
 
@@ -154,78 +152,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       if (next != _playheadUtcMs) {
         _playheadUtcMs = next; // Zero full-screen rebuild!
       }
-      _checkMotionOnlyAutoSkip(next);
     }
-  }
-
-  static const int _preRecordMs = 10000; // Preserve up to 10s pre-trigger buffer before each motion event
-  static const int _postRecordMs = 10000; // Preserve up to 10s post-trigger buffer after each motion event
-
-  /// Returns the effective start timestamp for an event, preserving Blue Iris's pre-record buffer
-  /// (clamped to the actual recorded segment containing this event so we never land in unrecorded air).
-  int _eventStartWithPreRecord(TimelineEvent ev, DayTimelineData data) {
-    final desired = (ev.utcMs - _preRecordMs).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
-    for (final seg in data.segments) {
-      if (ev.utcMs >= seg.startUtcMs - 2000 && ev.utcMs <= seg.endUtcMs + 2000) {
-        return desired.clamp(seg.startUtcMs, ev.utcMs);
-      }
-    }
-    return desired;
-  }
-
-  /// Returns the effective end timestamp for an event, preserving Blue Iris's post-record tail.
-  int _eventEndWithPostRecord(TimelineEvent ev, DayTimelineData data) {
-    final desired = (ev.endUtcMs + _postRecordMs).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
-    for (final seg in data.segments) {
-      if (ev.endUtcMs >= seg.startUtcMs - 2000 && ev.endUtcMs <= seg.endUtcMs + 2000) {
-        return desired.clamp(ev.endUtcMs, seg.endUtcMs);
-      }
-    }
-    return desired;
-  }
-
-  void _checkMotionOnlyAutoSkip(int currentUtcMs) {
-    if (!_motionOnly || !_isPlaying || _isDragging) return;
-    final events = _timeline.events;
-    if (events.isEmpty) return;
-    if (DateTime.now().difference(_lastAutoSkipAt).inMilliseconds < 2500) return;
-
-    for (final ev in events) {
-      final startWin = _eventStartWithPreRecord(ev, _timeline) - 1500;
-      final endWin = _eventEndWithPostRecord(ev, _timeline) + 1500;
-      if (currentUtcMs >= startWin && currentUtcMs <= endWin) {
-        return; // Inside pre-record, active motion, or post-record window — keep playing!
-      }
-    }
-    for (final ev in events) {
-      if (ev.utcMs > currentUtcMs + 1000) {
-        _lastAutoSkipAt = DateTime.now();
-        _seekToUtcMs(_eventStartWithPreRecord(ev, _timeline), autoPlay: true, snapToMotion: false);
-        return;
-      }
-    }
-  }
-
-  int _snapUtcIfMotionOnly(int utcMs) {
-    if (!_motionOnly || _timeline.events.isEmpty) return utcMs;
-    final events = _timeline.events;
-    for (final ev in events) {
-      final startWin = _eventStartWithPreRecord(ev, _timeline);
-      final endWin = _eventEndWithPostRecord(ev, _timeline);
-      if (utcMs >= startWin && utcMs <= endWin) {
-        return utcMs;
-      }
-    }
-    TimelineEvent nearest = events.first;
-    int bestDist = (nearest.utcMs - utcMs).abs();
-    for (final ev in events) {
-      final d = (ev.utcMs - utcMs).abs();
-      if (d < bestDist) {
-        bestDist = d;
-        nearest = ev;
-      }
-    }
-    return _eventStartWithPreRecord(nearest, _timeline);
   }
 
   Future<void> _loadDay(DateTime localDay) async {
@@ -240,10 +167,10 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (!mounted) return;
 
     int initialTarget;
-    if (data.events.isNotEmpty) {
-      initialTarget = _eventStartWithPreRecord(data.events.last, data);
-    } else if (data.latestRecordedUtcMs != null) {
-      initialTarget = (data.latestRecordedUtcMs! - 15000).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
+    if (data.segments.isNotEmpty) {
+      initialTarget = data.segments.last.startUtcMs;
+    } else if (data.events.isNotEmpty) {
+      initialTarget = data.events.last.utcMs;
     } else {
       initialTarget = data.dayStartUtcMs + 12 * 3600 * 1000;
     }
@@ -256,18 +183,16 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     });
 
     if (data.hasRecordings) {
-      await _seekToUtcMs(initialTarget, autoPlay: true, snapToMotion: false);
+      await _seekToUtcMs(initialTarget, autoPlay: true);
     } else {
       _disposePlaybackStream();
       setState(() => _streamStatus = 'No recordings on this day');
     }
   }
 
-  Future<void> _seekToUtcMs(int utcMs, {bool? autoPlay, bool snapToMotion = true}) async {
-    final rawTarget = utcMs.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
-    final target = snapToMotion ? _snapUtcIfMotionOnly(rawTarget) : rawTarget;
+  Future<void> _seekToUtcMs(int utcMs, {bool? autoPlay}) async {
+    final target = utcMs.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
     final playing = autoPlay ?? _isPlaying;
-    _lastAutoSkipAt = DateTime.now();
 
     setState(() {
       _playheadUtcMs = target;
@@ -341,13 +266,13 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       }
     }
     if (target != null) {
-      _seekToUtcMs(_eventStartWithPreRecord(target, _timeline), autoPlay: true, snapToMotion: false);
+      _seekToUtcMs(target.utcMs, autoPlay: true);
     }
   }
 
   void _togglePlayPause() {
     HapticFeedback.selectionClick();
-    _seekToUtcMs(_playheadUtcMs, autoPlay: !_isPlaying, snapToMotion: false);
+    _seekToUtcMs(_playheadUtcMs, autoPlay: !_isPlaying);
   }
 
   void _selectSpeed(int speedPct) {
@@ -355,7 +280,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     HapticFeedback.selectionClick();
     setState(() => _speedPct = speedPct);
     if (_isPlaying) {
-      _seekToUtcMs(_playheadUtcMs, autoPlay: true, snapToMotion: false);
+      _seekToUtcMs(_playheadUtcMs, autoPlay: true);
     }
   }
 
@@ -564,13 +489,13 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       ),
                     ),
                     _glassChip(
-                      label: _motionOnly ? 'Motion Only' : 'All Video',
+                      label: _motionOnly ? 'Skip Gaps' : 'All Video',
                       active: _motionOnly,
                       activeColor: _colorMotion,
                       onTap: () {
                         HapticFeedback.selectionClick();
                         setState(() => _motionOnly = !_motionOnly);
-                        _seekToUtcMs(_playheadUtcMs, autoPlay: _isPlaying, snapToMotion: _motionOnly);
+                        _seekToUtcMs(_playheadUtcMs, autoPlay: _isPlaying);
                         _scheduleLandscapeHudHide();
                       },
                     ),
@@ -631,7 +556,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           onPressed: () {
-                            _seekToUtcMs(_playheadUtcMs - 10000, snapToMotion: false);
+                            _seekToUtcMs(_playheadUtcMs - 10000);
                             _scheduleLandscapeHudHide();
                           },
                           icon: const Icon(Icons.replay_10_rounded, color: Colors.white, size: 22),
@@ -656,7 +581,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           onPressed: () {
-                            _seekToUtcMs(_playheadUtcMs + 10000, snapToMotion: false);
+                            _seekToUtcMs(_playheadUtcMs + 10000);
                             _scheduleLandscapeHudHide();
                           },
                           icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 22),
@@ -747,7 +672,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       onTap: () {
                         HapticFeedback.selectionClick();
                         setState(() => _motionOnly = !_motionOnly);
-                        _seekToUtcMs(_playheadUtcMs, autoPlay: _isPlaying, snapToMotion: _motionOnly);
+                        _seekToUtcMs(_playheadUtcMs, autoPlay: _isPlaying);
                       },
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 140),
@@ -760,7 +685,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                           border: Border.all(color: _motionOnly ? _colorMotion : borderColor),
                         ),
                         child: Text(
-                          _motionOnly ? 'Motion Only' : 'All Video',
+                          _motionOnly ? 'Skip Gaps' : 'All Video',
                           style: TextStyle(
                             color: _motionOnly ? _colorMotion : onSurfaceVariant,
                             fontSize: 11,
@@ -867,7 +792,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       const SizedBox(width: 4),
                       IconButton(
                         visualDensity: VisualDensity.compact,
-                        onPressed: () => _seekToUtcMs(_playheadUtcMs - 10000, snapToMotion: false),
+                        onPressed: () => _seekToUtcMs(_playheadUtcMs - 10000),
                         icon: Icon(Icons.replay_10_rounded, color: onSurface, size: 25),
                         tooltip: '-10s',
                       ),
@@ -897,7 +822,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       const SizedBox(width: 10),
                       IconButton(
                         visualDensity: VisualDensity.compact,
-                        onPressed: () => _seekToUtcMs(_playheadUtcMs + 10000, snapToMotion: false),
+                        onPressed: () => _seekToUtcMs(_playheadUtcMs + 10000),
                         icon: Icon(Icons.forward_10_rounded, color: onSurface, size: 25),
                         tooltip: '+10s',
                       ),
@@ -1139,7 +1064,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
           behavior: HitTestBehavior.opaque,
           onTapUp: (details) {
             HapticFeedback.selectionClick();
-            _seekToUtcMs(utcFromTapX(details.localPosition.dx), autoPlay: true, snapToMotion: _motionOnly);
+            _seekToUtcMs(utcFromTapX(details.localPosition.dx), autoPlay: true);
             if (compact) _scheduleLandscapeHudHide();
           },
           onHorizontalDragStart: (details) {
@@ -1158,7 +1083,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
           },
           onHorizontalDragEnd: (_) {
             _isDragging = false;
-            _seekToUtcMs(_playheadUtcMs, autoPlay: true, snapToMotion: _motionOnly);
+            _seekToUtcMs(_playheadUtcMs, autoPlay: true);
             if (compact) _scheduleLandscapeHudHide();
           },
           child: RepaintBoundary(
