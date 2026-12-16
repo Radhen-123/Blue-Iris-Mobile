@@ -66,6 +66,10 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     _zoomController.addListener(_onZoomChanged);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _scheduleHudHide();
+    // Keep the tapped camera warm at 0ms while immediately releasing all other background grid decoders
+    // so Solo runs ultra-light with 1 single hardware decoder!
+    _pausedPoolForTimeline = true;
+    LiveStreamPool.instance.disposeAllExcept('${widget.siteId}_${_currentCamera.id}');
   }
 
   @override

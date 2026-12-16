@@ -91,8 +91,8 @@ class PooledCameraStream extends ChangeNotifier {
       final created = await NativeStreamBridge.createStream(
         url: url,
         fallbackImageUrl: fallbackImageUrl,
-        width: frameWidth.clamp(320, 1280),
-        height: frameHeight.clamp(180, 720),
+        width: frameWidth.clamp(320, 640),
+        height: frameHeight.clamp(192, 368),
         userAgent: BlueIrisClient.browserUserAgent,
       );
       if (_disposed || _refCount == 0) {
@@ -220,6 +220,16 @@ class LiveStreamPool {
     });
   }
 
+  /// Disposes every pooled decoder EXCEPT `keepKey` (e.g. keeps the tapped camera at 0ms
+  /// when opening Solo Full Screen while immediately freeing all other 8-10 background decoders).
+  Future<void> disposeAllExcept(String keepKey) async {
+    final toRemove = _streams.values.where((s) => s.key != keepKey).toList();
+    for (final s in toRemove) {
+      _streams.remove(s.key);
+      s._disposeNow(callNative: true);
+    }
+  }
+
   Future<void> disposeAll() async {
     final all = _streams.values.toList();
     _streams.clear();
@@ -234,3 +244,4 @@ class LiveStreamPool {
     _eventSub = null;
   }
 }
+

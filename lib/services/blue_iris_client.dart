@@ -369,20 +369,20 @@ class BlueIrisClient {
     VideoQuality effective = quality;
     if (effective == VideoQuality.auto) {
       if (isGrid) {
-        effective = isCellular ? VideoQuality.q360p : VideoQuality.q480p;
+        effective = VideoQuality.q360p; // Crisp on 2-col phone tiles while cutting decode CPU/RAM by ~50%
       } else {
         effective = isCellular ? VideoQuality.q720p : camera.nativeBestQuality;
       }
     }
 
     final (boxW, boxH, qVal, kbps, gop, extra) = switch (effective) {
-      VideoQuality.q2160p => (3840, 2160, 21, 6500, 60, '&decode=1'),
-      VideoQuality.q1440p => (2560, 1440, 22, 4200, 60, '&decode=1'),
-      VideoQuality.q1080p => (1920, 1080, 22, 2800, 60, isGrid ? '&decode=-1' : ''),
-      VideoQuality.q720p => (1280, 720, 23, 1400, 45, isGrid ? '&decode=-1' : ''),
-      VideoQuality.q480p => (camera.isPanoramic ? 1024 : 856, 480, 24, 800, 30, '&decode=-1'),
-      VideoQuality.q360p => (camera.isPanoramic ? 856 : 640, 360, 27, 400, 30, '&decode=-1'),
-      VideoQuality.auto => (camera.isPanoramic ? 1024 : 856, 480, 24, 800, 30, '&decode=-1'),
+      VideoQuality.q2160p => (3840, 2160, 21, 6000, 60, '&decode=1'),
+      VideoQuality.q1440p => (2560, 1440, 22, 3800, 60, '&decode=1'),
+      VideoQuality.q1080p => (1920, 1080, 23, 2400, 60, isGrid ? '&decode=-1' : ''),
+      VideoQuality.q720p => (1280, 720, 24, 1200, 45, isGrid ? '&decode=-1' : ''),
+      VideoQuality.q480p => (camera.isPanoramic ? 960 : 848, 480, 26, 650, 30, '&decode=-1'),
+      VideoQuality.q360p => (camera.isPanoramic ? 848 : 640, 368, 28, isCellular ? 320 : 450, 30, '&decode=-1'),
+      VideoQuality.auto => (camera.isPanoramic ? 848 : 640, 368, 28, 450, 30, '&decode=-1'),
     };
 
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
@@ -547,8 +547,8 @@ class BlueIrisClient {
     final clampedSpeed = speedPct.clamp(50, 800);
     final boxW = isCellular ? 848 : 1280;
     final boxH = isCellular ? 480 : 720;
-    final qVal = isCellular ? 28 : 25;
-    final kbps = isCellular ? 900 : 1800;
+    final qVal = isCellular ? 30 : 28;
+    final kbps = isCellular ? 750 : 1400;
     final skipArg = skipDeadAir ? '&skipdeadair=1' : '&skipdeadair=0';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
     return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=0&stream=0'

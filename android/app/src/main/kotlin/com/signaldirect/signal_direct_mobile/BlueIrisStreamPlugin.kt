@@ -278,7 +278,7 @@ class BlueIrisStreamPlugin(
                     return Pair(false, true)
                 }
 
-                val input = BufferedInputStream(conn.inputStream, 65536)
+                val input = BufferedInputStream(conn.inputStream, 16384)
                 val startHdr = ByteArray(6)
                 readExact(input, startHdr, 6)
                 if (startHdr[0] == '<'.code.toByte()) {
@@ -311,7 +311,7 @@ class BlueIrisStreamPlugin(
                 val audioHdr = ByteArray(4)
                 val statusLen = ByteArray(1)
                 val statusPayload = ByteArray(256)
-                var packetBuf = ByteArray(256 * 1024)
+                var packetBuf = ByteArray(64 * 1024)
                 val bufferInfo = MediaCodec.BufferInfo()
                 val openedAt = System.currentTimeMillis()
                 var lastTelemetry = -1

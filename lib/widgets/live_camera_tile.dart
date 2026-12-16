@@ -204,16 +204,18 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // Zero-copy native hardware GPU texture — NEVER cropped (BoxFit.contain)
+              // Zero-copy native hardware GPU texture — NEVER cropped (BoxFit.contain), bilinear GPU filter (no mipmap VRAM bloat)
               if (handle != null)
-                FittedBox(
-                  fit: BoxFit.contain,
-                  child: SizedBox(
-                    width: frameW.toDouble(),
-                    height: frameH.toDouble(),
-                    child: Texture(
-                      textureId: handle.textureId,
-                      filterQuality: FilterQuality.medium,
+                RepaintBoundary(
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: SizedBox(
+                      width: frameW.toDouble(),
+                      height: frameH.toDouble(),
+                      child: Texture(
+                        textureId: handle.textureId,
+                        filterQuality: FilterQuality.low,
+                      ),
                     ),
                   ),
                 ),

@@ -59,7 +59,9 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   int _frameH = 720;
   String _streamStatus = 'Loading…';
 
-  int _playheadUtcMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+  final ValueNotifier<int> _playheadNotifier = ValueNotifier<int>(DateTime.now().toUtc().millisecondsSinceEpoch);
+  int get _playheadUtcMs => _playheadNotifier.value;
+  set _playheadUtcMs(int v) => _playheadNotifier.value = v;
   int _windowMinutes = 1440; // Full 24h day view by default
   int _speedPct = 100;
   bool _isPlaying = true;
@@ -95,6 +97,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _clockTimer?.cancel();
     _eventSub?.cancel();
     _disposePlaybackStream();
+    _playheadNotifier.dispose();
     _zoomController.dispose();
     super.dispose();
   }
@@ -133,7 +136,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       final utc = ev.frameUtcMs!.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
       _lastNativeUtcAt = DateTime.now();
       if ((utc - _playheadUtcMs).abs() >= 250) {
-        setState(() => _playheadUtcMs = utc);
+        _playheadUtcMs = utc; // Updates ONLY playhead listeners — zero full-screen rebuild!
       }
       _checkMotionOnlyAutoSkip(utc);
     }
@@ -149,7 +152,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       final advance = (dtMs * (_speedPct / 100.0)).round();
       final next = (_playheadUtcMs + advance).clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
       if (next != _playheadUtcMs) {
-        setState(() => _playheadUtcMs = next);
+        _playheadUtcMs = next; // Zero full-screen rebuild!
       }
       _checkMotionOnlyAutoSkip(next);
     }
@@ -424,11 +427,14 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       onPressed: () => Navigator.of(context).pop(),
                     ),
                     Expanded(
-                      child: Text(
-                        '${widget.camera.name}  •  ${_formatTimeOfDay(_playheadUtcMs)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _playheadNotifier,
+                        builder: (_, utcMs, __) => Text(
+                          '${widget.camera.name}  •  ${_formatTimeOfDay(utcMs)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
                     _glassChip(
@@ -663,9 +669,12 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                   // Row A: Current time + subtle color legend + 30m|2h|6h|24h range selector
                   Row(
                     children: [
-                      Text(
-                        _formatTimeOfDay(_playheadUtcMs),
-                        style: TextStyle(color: onSurface, fontSize: 12.5, fontWeight: FontWeight.w700),
+                      ValueListenableBuilder<int>(
+                        valueListenable: _playheadNotifier,
+                        builder: (_, utcMs, __) => Text(
+                          _formatTimeOfDay(utcMs),
+                          style: TextStyle(color: onSurface, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       _legendDot(_colorPerson, 'Person', onSurfaceVariant),
@@ -912,14 +921,16 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                 transformationController: _zoomController,
                 minScale: 1.0,
                 maxScale: 8.0,
-                child: FittedBox(
-                  fit: BoxFit.contain,
-                  child: SizedBox(
-                    width: _frameW.toDouble(),
-                    height: _frameH.toDouble(),
-                    child: Texture(
-                      textureId: _handle!.textureId,
-                      filterQuality: FilterQuality.medium,
+                child: RepaintBoundary(
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: SizedBox(
+                      width: _frameW.toDouble(),
+                      height: _frameH.toDouble(),
+                      child: Texture(
+                        textureId: _handle!.textureId,
+                        filterQuality: FilterQuality.low,
+                      ),
                     ),
                   ),
                 ),
@@ -938,9 +949,12 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                   color: const Color(0xBF0B0E14),
                   borderRadius: BorderRadius.circular(5),
                 ),
-                child: Text(
-                  _formatFullTimestamp(_playheadUtcMs),
-                  style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                child: ValueListenableBuilder<int>(
+                  valueListenable: _playheadNotifier,
+                  builder: (_, utcMs, __) => Text(
+                    _formatFullTimestamp(utcMs),
+                    style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                  ),
                 ),
               ),
             ),
@@ -1023,34 +1037,36 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
           },
           onHorizontalDragStart: (details) {
             _hudHideTimer?.cancel();
-            setState(() {
-              _isDragging = true;
-              if (isFullDay) _playheadUtcMs = utcFromTapX(details.localPosition.dx);
-            });
+            _isDragging = true;
+            if (isFullDay) _playheadUtcMs = utcFromTapX(details.localPosition.dx);
           },
           onHorizontalDragUpdate: (details) {
             if (isFullDay) {
-              setState(() => _playheadUtcMs = utcFromTapX(details.localPosition.dx));
+              _playheadUtcMs = utcFromTapX(details.localPosition.dx);
             } else {
               final deltaMs = (-details.delta.dx / width * windowMs).round();
-              final next = (_playheadUtcMs + deltaMs)
+              _playheadUtcMs = (_playheadUtcMs + deltaMs)
                   .clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
-              setState(() => _playheadUtcMs = next);
             }
           },
           onHorizontalDragEnd: (_) {
-            setState(() => _isDragging = false);
+            _isDragging = false;
             _seekToUtcMs(_playheadUtcMs, autoPlay: true, snapToMotion: _motionOnly);
             if (compact) _scheduleLandscapeHudHide();
           },
-          child: CustomPaint(
-            painter: _DayTimelinePainter(
-              timeline: _timeline,
-              playheadUtcMs: _playheadUtcMs,
-              windowMs: windowMs,
-              isFullDay: isFullDay,
-              isDark: isDark,
-              compact: compact,
+          child: RepaintBoundary(
+            child: ValueListenableBuilder<int>(
+              valueListenable: _playheadNotifier,
+              builder: (_, utcMs, __) => CustomPaint(
+                painter: _DayTimelinePainter(
+                  timeline: _timeline,
+                  playheadUtcMs: utcMs,
+                  windowMs: windowMs,
+                  isFullDay: isFullDay,
+                  isDark: isDark,
+                  compact: compact,
+                ),
+              ),
             ),
           ),
         );
