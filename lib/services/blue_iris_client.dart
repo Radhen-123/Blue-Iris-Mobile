@@ -216,9 +216,10 @@ class BlueIrisClient {
   }
 
   /// Switches the active Blue Iris profile (`lockMode`: 0=Auto Schedule, 1=Temp, 2=Hold).
-  Future<bool> setProfile(int profileIndex, {int lockMode = 2}) async {
+  /// Returns `null` on success, or the Blue Iris rejection reason string (e.g. `admin required`).
+  Future<String?> setProfile(int profileIndex, {int lockMode = 2}) async {
     final cur = _session;
-    if (cur == null || cur.isEmpty || isBackingOff) return false;
+    if (cur == null || cur.isEmpty || isBackingOff) return 'Not connected to Blue Iris.';
     try {
       final payload = lockMode == 0
           ? <String, dynamic>{'cmd': 'status', 'session': cur, 'lock': 0}
@@ -226,10 +227,16 @@ class BlueIrisClient {
       final resp = await _postJson(payload);
       if (resp['result'] == 'success') {
         _parseStatusProfileData(resp);
-        return true;
+        return null;
       }
-    } catch (_) {}
-    return false;
+      final data = resp['data'];
+      if (data is Map && data['reason'] != null) {
+        return data['reason'].toString();
+      }
+      return 'Blue Iris rejected the profile change.';
+    } catch (e) {
+      return e.toString();
+    }
   }
 
   Future<List<CameraInfo>> getCameras() async {

@@ -321,7 +321,16 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     HapticFeedback.selectionClick();
     setState(() => _switchingProfile = true);
     try {
-      await _client.setProfile(profileIndex, lockMode: lockMode);
+      final err = await _client.setProfile(profileIndex, lockMode: lockMode);
+      if (err != null && mounted) {
+        final msg = err.toLowerCase().contains('admin')
+            ? 'Blue Iris requires Administrator permission on this user to change profiles (Settings → Users).'
+            : 'Could not change profile: $err';
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
+        );
+      }
     } finally {
       if (mounted) setState(() => _switchingProfile = false);
     }
