@@ -10,13 +10,14 @@ class NativeStreamHandle {
 
 class NativeStreamEvent {
   final int streamId;
-  final String type; // 'frameSize' | 'telemetry' | 'status' | 'authExpired'
+  final String type; // 'frameSize' | 'telemetry' | 'status' | 'authExpired' | 'frameUtc'
   final int? width;
   final int? height;
   final bool? isRecording;
   final bool? isMotion;
   final bool? isTriggered;
   final String? statusText;
+  final int? frameUtcMs;
 
   const NativeStreamEvent({
     required this.streamId,
@@ -27,6 +28,7 @@ class NativeStreamEvent {
     this.isMotion,
     this.isTriggered,
     this.statusText,
+    this.frameUtcMs,
   });
 
   factory NativeStreamEvent.fromMap(Map<dynamic, dynamic> map) {
@@ -39,6 +41,7 @@ class NativeStreamEvent {
       isMotion: map['motion'] as bool?,
       isTriggered: map['triggered'] as bool?,
       statusText: map['status'] as String?,
+      frameUtcMs: (map['utcMs'] as num?)?.toInt(),
     );
   }
 }

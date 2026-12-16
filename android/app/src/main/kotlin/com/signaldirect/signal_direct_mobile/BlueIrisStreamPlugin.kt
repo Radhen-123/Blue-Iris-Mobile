@@ -317,6 +317,11 @@ class BlueIrisStreamPlugin(
                 var lastTelemetry = -1
                 var sawConfigNal = false
                 val isHevcStream = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
+                val isTimelineStream = urlStr.contains("/time/")
+                val speedScale = parseSpeedScale(urlStr)
+                var anchorFrameUtcMs = 0L
+                var anchorWallMs = 0L
+                var lastReportedUtcWallMs = 0L
 
                 while (!disposed.get() && !restartRequested.get()) {
                     readExact(input, blockHdr, 5)
@@ -329,6 +334,8 @@ class BlueIrisStreamPlugin(
                     when (blockHdr[4].toInt() and 0xFF) {
                         0 -> { // Video NAL packet
                             readExact(input, videoHdr, 18)
+                            val frameUtcMs = readLongLE(videoHdr, 6)
+                            val hasValidUtc = frameUtcMs in 946_684_800_000L..4_102_444_800_000L
                             val rawSize = readIntBE(videoHdr, 14)
                             if (rawSize <= 0 || rawSize > 16_000_000) break
                             if (packetBuf.size < rawSize) {
@@ -346,6 +353,25 @@ class BlueIrisStreamPlugin(
                                 }
                             }
 
+                            // Smooth real-time frame pacing on /time/ recorded playback streams so Blue Iris
+                            // packet bursts render smoothly at 1x/2x/4x/8x instead of flashing & freezing.
+                            if (isTimelineStream && hasValidUtc) {
+                                val nowMs = System.currentTimeMillis()
+                                if (anchorFrameUtcMs == 0L || kotlin.math.abs(frameUtcMs - anchorFrameUtcMs) > 4000L) {
+                                    anchorFrameUtcMs = frameUtcMs
+                                    anchorWallMs = nowMs
+                                } else {
+                                    val expectedWallMs = anchorWallMs + ((frameUtcMs - anchorFrameUtcMs) / speedScale).toLong()
+                                    val waitMs = expectedWallMs - nowMs
+                                    if (waitMs in 2L..320L) {
+                                        sleepQuiet(waitMs)
+                                    } else if (waitMs > 320L || waitMs < -600L) {
+                                        anchorFrameUtcMs = frameUtcMs
+                                        anchorWallMs = System.currentTimeMillis()
+                                    }
+                                }
+                            }
+
                             // Lazy-create MediaCodec ONLY when real video NALs arrive (keeps Surface untouched for virtual status pages!)
                             // Use safe <=1280x720 initial format so 180-deg 4K panoramic cameras never fail configure() on emulators/phones.
                             if (codec == null) {
@@ -354,7 +380,7 @@ class BlueIrisStreamPlugin(
                                     val safeW = initialWidth.coerceIn(320, 1280)
                                     val safeH = initialHeight.coerceIn(180, 720)
                                     val fmt = MediaFormat.createVideoFormat(mime, safeW, safeH)
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isTimelineStream) {
                                         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                                     }
                                     c.configure(fmt, producer.surface, null, 0)
@@ -368,35 +394,48 @@ class BlueIrisStreamPlugin(
                             }
 
                             val activeCodec = codec!!
-                            val inIdx = activeCodec.dequeueInputBuffer(10_000)
-                            if (inIdx >= 0) {
-                                val inBuf: ByteBuffer? = activeCodec.getInputBuffer(inIdx)
-                                inBuf?.clear()
-                                inBuf?.put(packetBuf, 0, rawSize)
-                                val ptsUs = System.nanoTime() / 1000L
-                                activeCodec.queueInputBuffer(inIdx, 0, rawSize, ptsUs, 0)
-                            }
-
-                            var outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
-                            while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                    val outFmt = activeCodec.outputFormat
-                                    val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
-                                    val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                                    if (w >= 64 && h >= 64) {
-                                        producer.setSize(w, h)
-                                        emitEvent(mapOf("streamId" to streamId, "type" to "frameSize", "width" to w, "height" to h))
-                                    }
-                                } else if (outIdx >= 0) {
-                                    // Zero-copy GPU Surface render!
-                                    activeCodec.releaseOutputBuffer(outIdx, true)
-                                    if (!gotFrame) {
-                                        gotFrame = true
-                                        conn.readTimeout = 15000
-                                        emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Live"))
-                                    }
+                            // NEVER silently drop an H.264/HEVC packet when input buffers are temporarily full:
+                            // drain output buffers and wait cleanly for an input slot (prevents P-frame corruption/flicker!).
+                            var queued = false
+                            while (!queued && !disposed.get() && !restartRequested.get()) {
+                                val inIdx = activeCodec.dequeueInputBuffer(15_000)
+                                if (inIdx >= 0) {
+                                    val inBuf: ByteBuffer? = activeCodec.getInputBuffer(inIdx)
+                                    inBuf?.clear()
+                                    inBuf?.put(packetBuf, 0, rawSize)
+                                    val ptsUs = if (hasValidUtc) frameUtcMs * 1000L else (System.nanoTime() / 1000L)
+                                    activeCodec.queueInputBuffer(inIdx, 0, rawSize, ptsUs, 0)
+                                    queued = true
                                 }
-                                outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
+
+                                var outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
+                                while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                        val outFmt = activeCodec.outputFormat
+                                        val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                                        val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                                        if (w >= 64 && h >= 64) {
+                                            producer.setSize(w, h)
+                                            emitEvent(mapOf("streamId" to streamId, "type" to "frameSize", "width" to w, "height" to h))
+                                        }
+                                    } else if (outIdx >= 0) {
+                                        // Zero-copy GPU Surface render!
+                                        activeCodec.releaseOutputBuffer(outIdx, true)
+                                        if (!gotFrame) {
+                                            gotFrame = true
+                                            conn.readTimeout = 15000
+                                            emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Live"))
+                                        }
+                                        if (isTimelineStream && hasValidUtc) {
+                                            val nowW = System.currentTimeMillis()
+                                            if (nowW - lastReportedUtcWallMs >= 200L) {
+                                                lastReportedUtcWallMs = nowW
+                                                emitEvent(mapOf("streamId" to streamId, "type" to "frameUtc", "utcMs" to frameUtcMs))
+                                            }
+                                        }
+                                    }
+                                    outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, 0)
+                                }
                             }
                         }
                         1 -> { // Audio block (skip in Phase 1)
@@ -543,6 +582,24 @@ class BlueIrisStreamPlugin(
                 ((b[off + 1].toInt() and 0xFF) shl 16) or
                 ((b[off + 2].toInt() and 0xFF) shl 8) or
                 (b[off + 3].toInt() and 0xFF)
+        }
+
+        private fun readLongLE(b: ByteArray, off: Int): Long {
+            var v = 0L
+            for (i in 0 until 8) {
+                v = v or ((b[off + i].toLong() and 0xFFL) shl (i * 8))
+            }
+            return v
+        }
+
+        private fun parseSpeedScale(url: String): Double {
+            val idx = url.indexOf("speed=")
+            if (idx < 0) return 1.0
+            val start = idx + 6
+            var end = start
+            while (end < url.length && url[end].isDigit()) end++
+            val pct = url.substring(start, end).toIntOrNull() ?: 100
+            return (pct.coerceIn(50, 800)) / 100.0
         }
 
         private fun containsCodecConfigNal(buf: ByteArray, len: Int, isHevc: Boolean): Boolean {

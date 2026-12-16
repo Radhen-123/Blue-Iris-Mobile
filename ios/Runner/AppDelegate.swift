@@ -213,6 +213,10 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     private var lastReportedW = 0
     private var lastReportedH = 0
     private var lastTelemetry = -1
+    private var lastVideoFrameUtcMs: Int64 = 0
+    private var anchorFrameUtcMs: Int64 = 0
+    private var anchorWallMs: Double = 0
+    private var lastReportedUtcWallMs: Double = 0
 
     private var formatDesc: CMVideoFormatDescription?
     private var vtSession: VTDecompressionSession?
@@ -310,6 +314,10 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         gotFrame = false
         streamOpenedAt = Date()
         lastTelemetry = -1
+        lastVideoFrameUtcMs = 0
+        anchorFrameUtcMs = 0
+        anchorWallMs = 0
+        lastReportedUtcWallMs = 0
 
         if !everRenderedFrame {
             emitEvent(["streamId": streamId, "type": "status", "status": "Connecting…"])
@@ -454,6 +462,7 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
                 guard rxBuffer.count >= 18 else { return }
                 let hdr = rxBuffer.prefix(18)
                 rxBuffer.removeFirst(18)
+                lastVideoFrameUtcMs = readInt64LE(hdr, offset: 6)
                 let size = readUInt32BE(hdr, offset: 14)
                 guard size > 0 && size <= 16_000_000 else {
                     closeConnectionOnly()
@@ -465,6 +474,30 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
                 guard rxBuffer.count >= size else { return }
                 let payload = Data(rxBuffer.prefix(size))
                 rxBuffer.removeFirst(size)
+                if currentUrl.contains("/time/"),
+                   lastVideoFrameUtcMs > 946_684_800_000,
+                   lastVideoFrameUtcMs < 4_102_444_800_000 {
+                    let speedScale = parseSpeedScale(currentUrl)
+                    let nowMs = Date().timeIntervalSince1970 * 1000.0
+                    if anchorFrameUtcMs == 0 || abs(lastVideoFrameUtcMs - anchorFrameUtcMs) > 4000 {
+                        anchorFrameUtcMs = lastVideoFrameUtcMs
+                        anchorWallMs = nowMs
+                    } else {
+                        let expectedWallMs = anchorWallMs + Double(lastVideoFrameUtcMs - anchorFrameUtcMs) / speedScale
+                        let waitMs = expectedWallMs - nowMs
+                        if waitMs >= 2.0 && waitMs <= 320.0 {
+                            Thread.sleep(forTimeInterval: waitMs / 1000.0)
+                        } else if waitMs > 320.0 || waitMs < -600.0 {
+                            anchorFrameUtcMs = lastVideoFrameUtcMs
+                            anchorWallMs = Date().timeIntervalSince1970 * 1000.0
+                        }
+                    }
+                    let reportNow = Date().timeIntervalSince1970 * 1000.0
+                    if reportNow - lastReportedUtcWallMs >= 200.0 {
+                        lastReportedUtcWallMs = reportNow
+                        emitEvent(["streamId": streamId, "type": "frameUtc", "utcMs": lastVideoFrameUtcMs])
+                    }
+                }
                 decodeAnnexBPacket(payload)
                 state = .waitingBlockHeader
 
@@ -794,6 +827,23 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         let b2 = UInt32(data[data.index(i0, offsetBy: 2)])
         let b3 = UInt32(data[data.index(i0, offsetBy: 3)])
         return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+
+    private func readInt64LE(_ data: Data, offset: Int) -> Int64 {
+        var v: UInt64 = 0
+        for i in 0..<8 {
+            let idx = data.index(data.startIndex, offsetBy: offset + i)
+            v |= UInt64(data[idx]) << UInt64(i * 8)
+        }
+        return Int64(bitPattern: v)
+    }
+
+    private func parseSpeedScale(_ url: String) -> Double {
+        guard let range = url.range(of: "speed=") else { return 1.0 }
+        let suffix = url[range.upperBound...]
+        let digits = suffix.prefix { $0.isNumber }
+        let pct = Double(digits) ?? 100.0
+        return max(0.5, min(8.0, pct / 100.0))
     }
 }
 

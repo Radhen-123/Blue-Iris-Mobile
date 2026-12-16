@@ -531,25 +531,28 @@ class BlueIrisClient {
     );
   }
 
-  /// Builds Blue Iris's native `/time/{cam}` recorded playback stream URL (matching Desktop's proven engine).
+  /// Builds Blue Iris's native `/time/{cam}` recorded playback stream URL.
+  /// Uses `d2w=0&decode=1` WITHOUT `zfl=1` so Blue Iris delivers complete, smoothly paced H.264 frames
+  /// (eliminating flickering, half-frames, and disappearing objects).
   String buildTimelinePlaybackUrl(
     CameraInfo camera, {
     required int startUtcMs,
     required int speedPct,
     required String opaqueId,
     required bool isCellular,
+    bool skipDeadAir = true,
   }) {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
     final clampedSpeed = speedPct.clamp(50, 800);
     final boxW = isCellular ? 856 : 1280;
     final boxH = isCellular ? 480 : 720;
-    final qVal = isCellular ? 32 : 35;
-    final kbps = isCellular ? 700 : 1400;
-    final subArg = clampedSpeed > 200 ? '&decode=-1' : '';
+    final qVal = isCellular ? 28 : 25;
+    final kbps = isCellular ? 900 : 2000;
+    final skipArg = skipDeadAir ? '&skipdeadair=1' : '&skipdeadair=0';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
     return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=0&stream=0'
-        '&q=$qVal&w=$w&h=$h&kbps=$kbps&gop=30&zfl=1&preset=1&speed=$clampedSpeed&skipdeadair=0&extend=2$subArg';
+        '&d2w=0&decode=1&q=$qVal&w=$w&h=$h&kbps=$kbps&gop=30&preset=1&speed=$clampedSpeed$skipArg&extend=2';
   }
 
   /// Isolated single-frame JPEG preview at a specific recorded UTC timestamp.
