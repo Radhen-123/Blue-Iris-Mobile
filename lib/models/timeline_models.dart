@@ -27,14 +27,15 @@ class TimelineEvent {
 
   static TimelineEventKind kindFromAlert(AiAlertInfo? ai) {
     if (ai == null) return TimelineEventKind.motion;
-    switch (ai.category) {
-      case AiCategory.person:
+    switch (ai.kind) {
+      case AiDetectionKind.person:
         return TimelineEventKind.person;
-      case AiCategory.vehicle:
+      case AiDetectionKind.vehicle:
         return TimelineEventKind.vehicle;
-      case AiCategory.animal:
+      case AiDetectionKind.animal:
         return TimelineEventKind.animal;
-      case AiCategory.other:
+      case AiDetectionKind.package:
+      case AiDetectionKind.other:
         return TimelineEventKind.alert;
     }
   }
@@ -80,3 +81,4 @@ class DayTimelineData {
     return best;
   }
 }
+
