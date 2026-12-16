@@ -67,13 +67,10 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   bool _isPlaying = true;
   bool _isDragging = false;
   bool _motionOnly = true;
-  bool _audioEnabled = true; // Play recorded audio by default at 1x speed (1-tap mute/unmute)
+  bool _audioEnabled = false; // Muted by default (1-tap speaker to unmute at 1x)
 
   bool _landscapeHudVisible = true;
   Timer? _hudHideTimer;
-  Timer? _clockTimer;
-  DateTime _lastClockTick = DateTime.now();
-  DateTime _lastNativeUtcAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   static DateTime _todayLocal() {
     final n = DateTime.now();
@@ -86,7 +83,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _frameW = widget.camera.width > 0 ? widget.camera.width : 1280;
     _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
     _eventSub = NativeStreamBridge.events.listen(_onNativeEvent);
-    _clockTimer = Timer.periodic(const Duration(milliseconds: 250), (_) => _onClockTick());
     _loadCalendarDates();
     _loadDay(_selectedDay);
   }
@@ -94,7 +90,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   @override
   void dispose() {
     _hudHideTimer?.cancel();
-    _clockTimer?.cancel();
     _eventSub?.cancel();
     _disposePlaybackStream();
     _playheadNotifier.dispose();
@@ -134,26 +129,30 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       setState(() => _streamStatus = ev.statusText!);
     } else if (ev.type == 'frameUtc' && ev.frameUtcMs != null && !_isDragging) {
       final utc = ev.frameUtcMs!.clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
-      _lastNativeUtcAt = DateTime.now();
-      if ((utc - _playheadUtcMs).abs() >= 250) {
-        _playheadUtcMs = utc; // Updates ONLY playhead listeners — zero full-screen rebuild!
+      if ((utc - _playheadUtcMs).abs() >= 150) {
+        _playheadUtcMs = utc; // Always locked 100% to the real decoded Blue Iris frame!
       }
+    } else if (ev.type == 'eof') {
+      // Blue Iris finished streaming this clip — advance to next event/segment if Skip Gaps is ON, else pause cleanly
+      if (_motionOnly) {
+        final nextEv = _findNextEventAfter(_playheadUtcMs + 3000);
+        if (nextEv != null) {
+          _seekToUtcMs(nextEv.utcMs, autoPlay: true);
+          return;
+        }
+      }
+      setState(() {
+        _isPlaying = false;
+        _streamStatus = 'End of clip';
+      });
     }
   }
 
-  void _onClockTick() {
-    final now = DateTime.now();
-    final dtMs = now.difference(_lastClockTick).inMilliseconds;
-    _lastClockTick = now;
-
-    if (!mounted || !_isPlaying || _isDragging || _streamStatus != 'Live') return;
-    if (now.difference(_lastNativeUtcAt).inMilliseconds > 700) {
-      final advance = (dtMs * (_speedPct / 100.0)).round();
-      final next = (_playheadUtcMs + advance).clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
-      if (next != _playheadUtcMs) {
-        _playheadUtcMs = next; // Zero full-screen rebuild!
-      }
+  TimelineEvent? _findNextEventAfter(int utcMs) {
+    for (final e in _timeline.events) {
+      if (e.utcMs > utcMs) return e;
     }
+    return null;
   }
 
   Future<void> _loadDay(DateTime localDay) async {
@@ -168,10 +167,11 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (!mounted) return;
 
     int initialTarget;
-    if (data.segments.isNotEmpty) {
-      initialTarget = data.segments.last.startUtcMs;
-    } else if (data.events.isNotEmpty) {
+    if (data.events.isNotEmpty) {
+      // Start directly on the latest real motion/AI event so we never land in empty pre-clip space ("No video")
       initialTarget = data.events.last.utcMs;
+    } else if (data.segments.isNotEmpty) {
+      initialTarget = data.segments.last.startUtcMs;
     } else {
       initialTarget = data.dayStartUtcMs + 12 * 3600 * 1000;
     }

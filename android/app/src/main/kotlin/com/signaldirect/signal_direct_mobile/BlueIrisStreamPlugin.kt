@@ -235,16 +235,28 @@ class BlueIrisStreamPlugin(
                     continue
                 }
 
-                // Only show "Connecting..." before the first frame has ever rendered;
-                // seamless quality upgrades (Grid <-> Solo) keep the live GPU frame visible!
-                if (!everRenderedFrame) {
-                    emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to "Connecting…"))
+                // Only show "Connecting..." before the first frame has ever rendered on live streams;
+                // on /time/ timeline seeks, always show "Seeking..." until the new seek's first frame arrives.
+                val isTimeline = url.contains("/time/")
+                if (!everRenderedFrame || isTimeline) {
+                    emitEvent(mapOf("streamId" to streamId, "type" to "status", "status" to if (isTimeline) "Seeking…" else "Connecting…"))
                 }
                 val (gotFrame, useCompositor) = streamBinaryVideoOnce(url)
                 if (gotFrame) everRenderedFrame = true
 
                 if (disposed.get()) break
                 if (restartRequested.get()) {
+                    backoffMs = 800L
+                    continue
+                }
+
+                // For /time/ recorded playback: NEVER loop the same `pos=` URL forever after EOF!
+                // Notify Flutter ("eof") and wait cleanly until the user seeks or closes playback.
+                if (isTimeline) {
+                    emitEvent(mapOf("streamId" to streamId, "type" to "eof"))
+                    while (!disposed.get() && !restartRequested.get()) {
+                        sleepQuiet(120)
+                    }
                     backoffMs = 800L
                     continue
                 }
@@ -521,18 +533,18 @@ class BlueIrisStreamPlugin(
                                                     val pcm = ByteArray(aacBufInfo.size)
                                                     ob.position(aacBufInfo.offset)
                                                     ob.get(pcm)
-                                                    audioTrack?.write(pcm, 0, pcm.size)
+                                                    audioTrack?.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
                                                 }
                                                 ac.releaseOutputBuffer(outI, false)
                                                 outI = ac.dequeueOutputBuffer(aacBufInfo, 0)
                                             }
                                         }
                                     } else {
-                                        // Raw 16-bit LE PCM from Blue Iris
+                                        // Raw 16-bit LE PCM from Blue Iris (non-blocking so audio never stalls video!)
                                         if (audioTrack == null) {
                                             audioTrack = createStreamAudioTrack(streamAudioSampleRate, streamAudioChannels)
                                         }
-                                        audioTrack?.write(audioBuf, 0, audioBytes)
+                                        audioTrack?.write(audioBuf, 0, audioBytes, AudioTrack.WRITE_NON_BLOCKING)
                                     }
                                 }
                             }

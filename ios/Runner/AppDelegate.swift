@@ -329,8 +329,9 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         anchorWallMs = 0
         lastReportedUtcWallMs = 0
 
-        if !everRenderedFrame {
-            emitEvent(["streamId": streamId, "type": "status", "status": "Connecting…"])
+        let isTimeline = currentUrl.contains("/time/")
+        if !everRenderedFrame || isTimeline {
+            emitEvent(["streamId": streamId, "type": "status", "status": isTimeline ? "Seeking…" : "Connecting…"])
         }
 
         let cfg = URLSessionConfiguration.ephemeral
@@ -407,7 +408,11 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard !disposed else { return }
+        guard !disposed, task == self.dataTask else { return }
+        if currentUrl.contains("/time/") {
+            emitEvent(["streamId": streamId, "type": "eof"])
+            return
+        }
         workQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.openStream()
         }
