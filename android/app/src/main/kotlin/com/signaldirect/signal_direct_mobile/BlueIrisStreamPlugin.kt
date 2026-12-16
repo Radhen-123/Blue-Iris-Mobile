@@ -377,9 +377,12 @@ class BlueIrisStreamPlugin(
                             if (codec == null) {
                                 try {
                                     val c = MediaCodec.createDecoderByType(mime)
-                                    val safeW = initialWidth.coerceIn(320, 1280)
-                                    val safeH = initialHeight.coerceIn(180, 720)
+                                    val safeW = (initialWidth.coerceIn(320, 1280) + 15) and 15.inv()
+                                    val safeH = (initialHeight.coerceIn(192, 720) + 15) and 15.inv()
                                     val fmt = MediaFormat.createVideoFormat(mime, safeW, safeH)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime decode priority
+                                    }
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isTimelineStream) {
                                         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                                     }
@@ -412,11 +415,21 @@ class BlueIrisStreamPlugin(
                                 while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                         val outFmt = activeCodec.outputFormat
-                                        val w = outFmt.getInteger(MediaFormat.KEY_WIDTH)
-                                        val h = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                                        if (w >= 64 && h >= 64) {
-                                            producer.setSize(w, h)
-                                            emitEvent(mapOf("streamId" to streamId, "type" to "frameSize", "width" to w, "height" to h))
+                                        val cropW = if (outFmt.containsKey("crop-right") && outFmt.containsKey("crop-left")) {
+                                            outFmt.getInteger("crop-right") - outFmt.getInteger("crop-left") + 1
+                                        } else {
+                                            outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                                        }
+                                        val cropH = if (outFmt.containsKey("crop-bottom") && outFmt.containsKey("crop-top")) {
+                                            outFmt.getInteger("crop-bottom") - outFmt.getInteger("crop-top") + 1
+                                        } else {
+                                            outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                                        }
+                                        // NOTE: Do NOT call producer.setSize() while MediaCodec owns the Surface!
+                                        // MediaCodec sizes the ANativeWindow buffer queue directly; calling setSize()
+                                        // mid-stream reallocates the queue and causes purple/green YUV stride corruption.
+                                        if (cropW >= 64 && cropH >= 64) {
+                                            emitEvent(mapOf("streamId" to streamId, "type" to "frameSize", "width" to cropW, "height" to cropH))
                                         }
                                     } else if (outIdx >= 0) {
                                         // Zero-copy GPU Surface render!

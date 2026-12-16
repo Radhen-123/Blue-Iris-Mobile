@@ -545,10 +545,10 @@ class BlueIrisClient {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
     final clampedSpeed = speedPct.clamp(50, 800);
-    final boxW = isCellular ? 856 : 1280;
+    final boxW = isCellular ? 848 : 1280;
     final boxH = isCellular ? 480 : 720;
     final qVal = isCellular ? 28 : 25;
-    final kbps = isCellular ? 900 : 2000;
+    final kbps = isCellular ? 900 : 1800;
     final skipArg = skipDeadAir ? '&skipdeadair=1' : '&skipdeadair=0';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
     return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=0&stream=0'
@@ -562,9 +562,11 @@ class BlueIrisClient {
     return '$_baseUrl/time/$id?jpeg&isolate&pos=$targetUtcMs&session=$s&w=960&h=540&q=78&d2w=0';
   }
 
+  /// Aligns dimensions to 16-pixel H.264/HEVC macroblock boundaries so Android MediaCodec
+  /// never hits YUV chroma-stride misalignment (purple/green horizontal striping).
   static (int, int) _computeAspectPreservingSize(CameraInfo cam, int boxW, int boxH) {
     if (cam.width < 120 || cam.height < 90) {
-      return (boxW & ~7, boxH & ~7);
+      return ((boxW & ~15).clamp(160, 3840), (boxH & ~15).clamp(128, 2160));
     }
     if ((cam.width < cam.height) != (boxW < boxH)) {
       final tmp = boxW;
@@ -572,8 +574,8 @@ class BlueIrisClient {
       boxH = tmp;
     }
     final scale = (boxW / cam.width < boxH / cam.height ? boxW / cam.width : boxH / cam.height).clamp(0.0, 1.0);
-    final outW = (((cam.width * scale).round() + 3) & ~7).clamp(160, 3840);
-    final outH = (((cam.height * scale).round() + 3) & ~7).clamp(120, 2160);
+    final outW = (((cam.width * scale).round() + 7) & ~15).clamp(160, 3840);
+    final outH = (((cam.height * scale).round() + 7) & ~15).clamp(128, 2160);
     return (outW, outH);
   }
 

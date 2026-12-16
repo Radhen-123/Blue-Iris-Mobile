@@ -5,17 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/camera_info.dart';
 import '../services/blue_iris_client.dart';
+import '../services/live_stream_pool.dart';
 import '../services/native_stream_bridge.dart';
 import '../widgets/live_camera_tile.dart';
 import 'day_timeline_screen.dart';
 
 /// Pro Solo Full Screen live camera viewer.
 /// - Instant 0ms entry from Grid via `LiveStreamPool` (zero "Connecting..." flash).
+/// - Clean top bar (Back, Camera Name, Timeline shortcut, Quality picker).
+/// - Unclipped centered bottom pill bar (Speaker, Hold-to-Talk Mic, Zoom toggle, PTZ).
 /// - Never crops video (`BoxFit.contain`), supports Portrait & Landscape auto-rotate.
-/// - Pinch-to-zoom (1.0x - 8.0x), double-tap toggle (1.0x <-> 2.5x), and one-tap Zoom buttons.
-/// - Native Live Audio (Mute/Unmute) + Two-Way Push-to-Talk Microphone with hardware AEC.
-/// - Manual quality selector pill (Auto / 4K / 1440p / 1080p / 720p / 480p / 360p).
-/// - Auto-shown press-and-hold Hardware PTZ Control Pad when `camera.isPtzSupported == true`.
 class SoloCameraScreen extends StatefulWidget {
   final String siteId;
   final BlueIrisClient client;
@@ -48,10 +47,11 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   bool _isZoomed = false;
   double _currentScale = 1.0;
 
-  // Native Audio & Push-to-Talk state
   bool _audioListening = false;
   bool _talking = false;
   bool _resumeAudioAfterTalk = false;
+  bool _pausedPoolForTimeline = false;
+  int _soloStreamEpoch = 0;
 
   Timer? _hudTimer;
   int? _activePtzButton;
@@ -141,9 +141,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
         url: url,
         userAgent: BlueIrisClient.browserUserAgent,
       );
-      if (!ok && mounted) {
-        setState(() => _audioListening = false);
-      }
+      if (!ok && mounted) setState(() => _audioListening = false);
     }
     _scheduleHudHide();
   }
@@ -153,7 +151,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     HapticFeedback.mediumImpact();
     _hudTimer?.cancel();
 
-    // Pause speaker output while transmitting to avoid acoustic feedback howl
     _resumeAudioAfterTalk = _audioListening;
     if (_audioListening) {
       await NativeStreamBridge.stopAudioListen();
@@ -211,6 +208,9 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
       setState(() => _audioListening = false);
       await NativeStreamBridge.stopAudioListen();
     }
+    // Free background live decoders so Timeline Playback gets 100% CPU/GPU/bandwidth
+    _pausedPoolForTimeline = true;
+    await LiveStreamPool.instance.disposeAll();
     if (!mounted) return;
 
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -228,6 +228,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
     if (!mounted) return;
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    setState(() => _soloStreamEpoch++);
     if (wasListening) {
       setState(() => _audioListening = true);
       await NativeStreamBridge.startAudioListen(
@@ -258,240 +259,235 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     final qualityOptions = cam.supportedSoloQualities;
     final bottomInset = MediaQuery.of(context).padding.bottom;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          PageView.builder(
-            controller: _pageController,
-            physics: _isZoomed ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
-            itemCount: widget.cameras.length,
-            onPageChanged: (idx) async {
-              _stopActivePtz();
-              await _stopTalkback();
-              _zoomController.value = Matrix4.identity();
-              setState(() {
-                _currentIndex = idx;
-                _selectedQuality = VideoQuality.auto;
-                if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
-              });
-              if (_audioListening) {
-                await NativeStreamBridge.startAudioListen(
-                  url: widget.client.buildAudioListenUrl(widget.cameras[idx]),
-                  userAgent: BlueIrisClient.browserUserAgent,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          Navigator.of(context).pop(_pausedPoolForTimeline);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            PageView.builder(
+              controller: _pageController,
+              physics: _isZoomed ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
+              itemCount: widget.cameras.length,
+              onPageChanged: (idx) async {
+                _stopActivePtz();
+                await _stopTalkback();
+                _zoomController.value = Matrix4.identity();
+                setState(() {
+                  _currentIndex = idx;
+                  _selectedQuality = VideoQuality.auto;
+                  if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
+                });
+                if (_audioListening) {
+                  await NativeStreamBridge.startAudioListen(
+                    url: widget.client.buildAudioListenUrl(widget.cameras[idx]),
+                    userAgent: BlueIrisClient.browserUserAgent,
+                  );
+                }
+              },
+              itemBuilder: (context, idx) {
+                final pageCam = widget.cameras[idx];
+                return GestureDetector(
+                  onTap: _toggleHud,
+                  onDoubleTap: _toggleDoubleTapZoom,
+                  child: InteractiveViewer(
+                    transformationController: _zoomController,
+                    minScale: 1.0,
+                    maxScale: 8.0,
+                    child: LiveCameraTile(
+                      key: ValueKey('solo_${widget.siteId}_${pageCam.id}'),
+                      siteId: widget.siteId,
+                      client: widget.client,
+                      camera: pageCam,
+                      quality: idx == _currentIndex ? _selectedQuality : VideoQuality.auto,
+                      isGrid: false,
+                      isCellular: widget.isCellular,
+                      isAppActive: idx == _currentIndex,
+                      streamEpoch: _soloStreamEpoch,
+                      showNameOverlay: false,
+                      onTap: _toggleHud,
+                      onAuthExpired: widget.onAuthExpired,
+                    ),
+                  ),
                 );
-              }
-            },
-            itemBuilder: (context, idx) {
-              final pageCam = widget.cameras[idx];
-              return GestureDetector(
-                onTap: _toggleHud,
-                onDoubleTap: _toggleDoubleTapZoom,
-                child: InteractiveViewer(
-                  transformationController: _zoomController,
-                  minScale: 1.0,
-                  maxScale: 8.0,
-                  child: LiveCameraTile(
-                    key: ValueKey('solo_${widget.siteId}_${pageCam.id}'),
-                    siteId: widget.siteId,
-                    client: widget.client,
-                    camera: pageCam,
-                    quality: idx == _currentIndex ? _selectedQuality : VideoQuality.auto,
-                    isGrid: false,
-                    isCellular: widget.isCellular,
-                    isAppActive: idx == _currentIndex,
-                    streamEpoch: 0,
-                    showNameOverlay: false,
-                    onTap: _toggleHud,
-                    onAuthExpired: widget.onAuthExpired,
-                  ),
-                ),
-              );
-            },
-          ),
+              },
+            ),
 
-          // Top HUD bar
-          if (_hudVisible || _talking)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                padding: EdgeInsets.fromLTRB(8, MediaQuery.of(context).padding.top + 6, 12, 12),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Color(0xD9000000), Colors.transparent],
+            // Top HUD bar: Back | Camera Name | Timeline | Quality
+            if (_hudVisible || _talking)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  padding: EdgeInsets.fromLTRB(6, MediaQuery.of(context).padding.top + 6, 10, 12),
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xD9000000), Colors.transparent],
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white, size: 20),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            cam.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w700),
-                          ),
-                          Row(
-                            children: [
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF10B981)),
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                '${_currentIndex + 1} / ${widget.cameras.length}  •  ${_selectedQuality.label}${_audioListening ? '  •  Audio' : ''}',
-                                style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 11),
-                              ),
-                            ],
-                          ),
-                        ],
+                  child: Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white, size: 20),
+                        onPressed: () => Navigator.of(context).pop(_pausedPoolForTimeline),
                       ),
-                    ),
-                    if (_isZoomed)
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              cam.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
+                            ),
+                            Row(
+                              children: [
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF10B981)),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '${_currentIndex + 1}/${widget.cameras.length} • ${_selectedQuality.label}${_audioListening ? ' • Audio' : ''}',
+                                  style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 11),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
-                        child: _hudChip('1× Reset', onTap: () => _setZoomScale(1.0)),
+                        child: _hudChip(
+                          'Timeline',
+                          icon: defaultTargetPlatform == TargetPlatform.iOS
+                              ? CupertinoIcons.clock
+                              : Icons.history_rounded,
+                          onTap: _openDayTimeline,
+                        ),
                       ),
-                    if (defaultTargetPlatform == TargetPlatform.iOS)
-                      _hudChip(
-                        '${_selectedQuality.label} ▾',
-                        onTap: () {
-                          showCupertinoModalPopup<void>(
-                            context: context,
-                            builder: (ctx) => CupertinoActionSheet(
-                              title: const Text('Stream Quality'),
-                              actions: [
-                                for (final q in qualityOptions)
-                                  CupertinoActionSheetAction(
-                                    onPressed: () {
-                                      Navigator.of(ctx).pop();
-                                      setState(() => _selectedQuality = q);
-                                    },
+                      if (defaultTargetPlatform == TargetPlatform.iOS)
+                        _hudChip(
+                          '${_selectedQuality.label} ▾',
+                          onTap: () {
+                            showCupertinoModalPopup<void>(
+                              context: context,
+                              builder: (ctx) => CupertinoActionSheet(
+                                title: const Text('Stream Quality'),
+                                actions: [
+                                  for (final q in qualityOptions)
+                                    CupertinoActionSheetAction(
+                                      onPressed: () {
+                                        Navigator.of(ctx).pop();
+                                        setState(() => _selectedQuality = q);
+                                      },
+                                      child: Text(
+                                        q == _selectedQuality ? '✓ ${q.label}' : q.label,
+                                        style: TextStyle(
+                                          color: q == _selectedQuality ? const Color(0xFFEF4444) : null,
+                                          fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                                cancelButton: CupertinoActionSheetAction(
+                                  isDefaultAction: true,
+                                  onPressed: () => Navigator.of(ctx).pop(),
+                                  child: const Text('Cancel'),
+                                ),
+                              ),
+                            );
+                          },
+                        )
+                      else
+                        PopupMenuButton<VideoQuality>(
+                          color: const Color(0xFF141821),
+                          onSelected: (q) => setState(() => _selectedQuality = q),
+                          itemBuilder: (_) => qualityOptions
+                              .map((q) => PopupMenuItem(
+                                    value: q,
                                     child: Text(
-                                      q == _selectedQuality ? '✓ ${q.label}' : q.label,
+                                      q.label,
                                       style: TextStyle(
-                                        color: q == _selectedQuality ? const Color(0xFFEF4444) : null,
+                                        color: q == _selectedQuality ? const Color(0xFFEF4444) : Colors.white,
                                         fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
                                       ),
                                     ),
-                                  ),
-                              ],
-                              cancelButton: CupertinoActionSheetAction(
-                                isDefaultAction: true,
-                                onPressed: () => Navigator.of(ctx).pop(),
-                                child: const Text('Cancel'),
-                              ),
-                            ),
-                          );
-                        },
-                      )
-                    else
-                      PopupMenuButton<VideoQuality>(
-                        color: const Color(0xFF141821),
-                        onSelected: (q) => setState(() => _selectedQuality = q),
-                        itemBuilder: (_) => qualityOptions
-                            .map((q) => PopupMenuItem(
-                                  value: q,
-                                  child: Text(
-                                    q.label,
-                                    style: TextStyle(
-                                      color: q == _selectedQuality ? const Color(0xFFEF4444) : Colors.white,
-                                      fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
-                                    ),
-                                  ),
-                                ))
-                            .toList(),
-                        child: _hudChip('${_selectedQuality.label} ▾'),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-
-          // Active Push-to-Talk banner
-          if (_talking)
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 62,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xE6DC2626),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: const Color(0xFFFCA5A5)),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.mic, color: Colors.white, size: 15),
-                      SizedBox(width: 6),
-                      Text(
-                        'TALKING TO CAMERA…',
-                        style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.4),
-                      ),
+                                  ))
+                              .toList(),
+                          child: _hudChip('${_selectedQuality.label} ▾'),
+                        ),
                     ],
                   ),
                 ),
               ),
-            ),
 
-          // Bottom Pro Control Dock: Audio Listen | Hold-to-Talk Mic | Zoom | PTZ
-          if (_hudVisible || _talking)
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: bottomInset + 16,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xD910141D),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0xFF2B3242)),
+            // Active Push-to-Talk banner
+            if (_talking)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 62,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xE6DC2626),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: const Color(0xFFFCA5A5)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.mic, color: Colors.white, size: 15),
+                        SizedBox(width: 6),
+                        Text(
+                          'TALKING TO CAMERA…',
+                          style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.4),
+                        ),
+                      ],
+                    ),
                   ),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
+                ),
+              ),
+
+            // Clean, Unclipped Floating Bottom Action Bar: Speaker | Hold to Talk | Zoom | PTZ
+            if (_hudVisible || _talking)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: bottomInset + 18,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xD910141D),
+                      borderRadius: BorderRadius.circular(28),
+                      border: Border.all(color: const Color(0xFF2B3242)),
+                    ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        // Day-Only Timeline Playback (shared iOS & Android)
-                        _dockButton(
-                          icon: defaultTargetPlatform == TargetPlatform.iOS
-                              ? CupertinoIcons.clock
-                              : Icons.history_rounded,
-                          label: 'Timeline',
-                          active: false,
-                          activeColor: const Color(0xFFDC2626),
-                          onTap: _openDayTimeline,
-                        ),
-                        const SizedBox(width: 6),
-
-                        // Live Audio Mute / Unmute
-                        _dockButton(
+                        _circleDockIcon(
                           icon: _audioListening ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                          label: _audioListening ? 'Sound' : 'Muted',
                           active: _audioListening,
                           activeColor: const Color(0xFF10B981),
+                          tooltip: _audioListening ? 'Mute audio' : 'Listen to audio',
                           onTap: _toggleAudioListen,
                         ),
-                        const SizedBox(width: 6),
-
-                        // Two-Way Push-to-Talk Microphone (Hold to Speak)
+                        const SizedBox(width: 10),
                         GestureDetector(
                           onLongPressStart: (_) => _startTalkback(),
                           onLongPressEnd: (_) => _stopTalkback(),
@@ -508,12 +504,12 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                           },
                           child: AnimatedContainer(
                             duration: const Duration(milliseconds: 140),
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
                             decoration: BoxDecoration(
-                              color: _talking ? const Color(0xFFDC2626) : const Color(0xFF1B202D),
-                              borderRadius: BorderRadius.circular(10),
+                              color: _talking ? const Color(0xFFDC2626) : const Color(0xFF1E2433),
+                              borderRadius: BorderRadius.circular(22),
                               border: Border.all(
-                                color: _talking ? const Color(0xFFFCA5A5) : const Color(0xFF333B4E),
+                                color: _talking ? const Color(0xFFFCA5A5) : const Color(0xFF394257),
                               ),
                             ),
                             child: Row(
@@ -524,68 +520,44 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                                   color: Colors.white,
                                   size: 18,
                                 ),
-                                const SizedBox(width: 5),
+                                const SizedBox(width: 6),
                                 Text(
-                                  _talking ? 'Talking' : 'Hold Talk',
-                                  style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                                  _talking ? 'Talking…' : 'Hold to Talk',
+                                  style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
                                 ),
                               ],
                             ),
                           ),
                         ),
-                        const SizedBox(width: 6),
-
-                        // Compact Digital Zoom (- / 1.0x / +)
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1B202D),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: const Color(0xFF333B4E)),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              GestureDetector(
-                                onTap: () => _setZoomScale(_currentScale - 0.75),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                                  child: Icon(Icons.zoom_out, color: Colors.white, size: 18),
-                                ),
+                        const SizedBox(width: 10),
+                        GestureDetector(
+                          onTap: _toggleDoubleTapZoom,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: _isZoomed ? const Color(0xFF0284C7).withValues(alpha: 0.25) : const Color(0xFF1B202D),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: _isZoomed ? const Color(0xFF38BDF8) : const Color(0xFF333B4E),
                               ),
-                              GestureDetector(
-                                onTap: () => _setZoomScale(1.0),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                                  child: Text(
-                                    '${_currentScale.toStringAsFixed(1)}×',
-                                    style: TextStyle(
-                                      color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
+                            ),
+                            child: Text(
+                              '${_currentScale.toStringAsFixed(1)}×',
+                              style: TextStyle(
+                                color: _isZoomed ? const Color(0xFF38BDF8) : Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
                               ),
-                              GestureDetector(
-                                onTap: () => _setZoomScale(_currentScale + 0.75),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                                  child: Icon(Icons.zoom_in, color: Colors.white, size: 18),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-
-                        // Auto-shown Hardware PTZ button
                         if (cam.isPtzSupported) ...[
-                          const SizedBox(width: 6),
-                          _dockButton(
+                          const SizedBox(width: 10),
+                          _circleDockIcon(
                             icon: Icons.control_camera_rounded,
-                            label: 'PTZ',
                             active: _ptzOpen,
-                            activeColor: const Color(0xFF0284C7),
+                            activeColor: const Color(0xFF38BDF8),
+                            tooltip: 'PTZ Controls',
                             onTap: () {
                               setState(() {
                                 _ptzOpen = !_ptzOpen;
@@ -600,67 +572,66 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                   ),
                 ),
               ),
-            ),
 
-          // Auto-shown Hardware PTZ Control Pad
-          if (_ptzOpen && cam.isPtzSupported)
-            Positioned(
-              right: 14,
-              bottom: bottomInset + 76,
-              child: _buildPtzPad(),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _dockButton({
-    required IconData icon,
-    required String label,
-    required bool active,
-    required Color activeColor,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-        decoration: BoxDecoration(
-          color: active ? activeColor.withValues(alpha: 0.25) : const Color(0xFF1B202D),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: active ? activeColor : const Color(0xFF333B4E)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: active ? activeColor : Colors.white, size: 18),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                color: active ? activeColor : Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+            // Auto-shown Hardware PTZ Control Pad
+            if (_ptzOpen && cam.isPtzSupported)
+              Positioned(
+                right: 14,
+                bottom: bottomInset + 78,
+                child: _buildPtzPad(),
               ),
-            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _hudChip(String text, {bool active = false, VoidCallback? onTap}) {
+  Widget _circleDockIcon({
+    required IconData icon,
+    required bool active,
+    required Color activeColor,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active ? activeColor.withValues(alpha: 0.25) : const Color(0xFF1B202D),
+            border: Border.all(color: active ? activeColor : const Color(0xFF333B4E)),
+          ),
+          child: Icon(icon, color: active ? activeColor : Colors.white, size: 19),
+        ),
+      ),
+    );
+  }
+
+  Widget _hudChip(String text, {IconData? icon, bool active = false, VoidCallback? onTap}) {
     final child = Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: active ? const Color(0xFF0284C7) : const Color(0xCC161A24),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: active ? const Color(0xFF38BDF8) : const Color(0xFF333A4A)),
       ),
-      child: Text(
-        text,
-        style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, color: Colors.white, size: 14),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            text,
+            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+        ],
       ),
     );
     return onTap != null ? GestureDetector(onTap: onTap, child: child) : child;
