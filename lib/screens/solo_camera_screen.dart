@@ -7,6 +7,7 @@ import '../models/camera_info.dart';
 import '../services/blue_iris_client.dart';
 import '../services/native_stream_bridge.dart';
 import '../widgets/live_camera_tile.dart';
+import 'day_timeline_screen.dart';
 
 /// Pro Solo Full Screen live camera viewer.
 /// - Instant 0ms entry from Grid via `LiveStreamPool` (zero "Connecting..." flash).
@@ -193,6 +194,42 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     await NativeStreamBridge.stopTalkback();
     if (_resumeAudioAfterTalk && mounted) {
       _resumeAudioAfterTalk = false;
+      await NativeStreamBridge.startAudioListen(
+        url: widget.client.buildAudioListenUrl(_currentCamera),
+        userAgent: BlueIrisClient.browserUserAgent,
+      );
+    }
+    _scheduleHudHide();
+  }
+
+  Future<void> _openDayTimeline() async {
+    HapticFeedback.selectionClick();
+    _stopActivePtz();
+    await _stopTalkback();
+    final wasListening = _audioListening;
+    if (_audioListening) {
+      setState(() => _audioListening = false);
+      await NativeStreamBridge.stopAudioListen();
+    }
+    if (!mounted) return;
+
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (!mounted) return;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DayTimelineScreen(
+          client: widget.client,
+          camera: _currentCamera,
+          isCellular: widget.isCellular,
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (wasListening) {
+      setState(() => _audioListening = true);
       await NativeStreamBridge.startAudioListen(
         url: widget.client.buildAudioListenUrl(_currentCamera),
         userAgent: BlueIrisClient.browserUserAgent,
@@ -432,6 +469,18 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        // Day-Only Timeline Playback (shared iOS & Android)
+                        _dockButton(
+                          icon: defaultTargetPlatform == TargetPlatform.iOS
+                              ? CupertinoIcons.clock
+                              : Icons.history_rounded,
+                          label: 'Timeline',
+                          active: false,
+                          activeColor: const Color(0xFFDC2626),
+                          onTap: _openDayTimeline,
+                        ),
+                        const SizedBox(width: 6),
+
                         // Live Audio Mute / Unmute
                         _dockButton(
                           icon: _audioListening ? Icons.volume_up_rounded : Icons.volume_off_rounded,
