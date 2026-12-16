@@ -407,8 +407,37 @@ class BlueIrisClient {
     return '$_baseUrl/audio/$id?session=${_session ?? ''}';
   }
 
-  /// Fetches all recorded footage segments (`cliplist`) and motion/AI events (`alertlist`)
-  /// for a single local calendar day on one camera.
+  /// Queries Blue Iris's fast clip-calendar index (`cmd: "cliplist", tiles: true`)
+  /// to return all local calendar dates that have recorded footage.
+  Future<Set<DateTime>> getRecordedCalendarDates(String cameraId) async {
+    final dates = <DateTime>{};
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return dates;
+
+    try {
+      final resp = await _postJson({
+        'cmd': 'cliplist',
+        'camera': cameraId.isEmpty ? 'index' : cameraId,
+        'tiles': true,
+        'session': cur,
+      });
+      final data = resp['data'];
+      if (data is List) {
+        for (final item in data) {
+          if (item is! Map<String, dynamic>) continue;
+          final unixSec = (item['date'] as num?)?.toInt() ?? 0;
+          if (unixSec > 0) {
+            final local = DateTime.fromMillisecondsSinceEpoch(unixSec * 1000, isUtc: true).toLocal();
+            dates.add(DateTime(local.year, local.month, local.day));
+          }
+        }
+      }
+    } catch (_) {}
+    return dates;
+  }
+
+  /// Queries Blue Iris's native high-speed `cmd: "timeline"` aggregator (1-second resolution)
+  /// for all recorded footage spans and motion/AI alert markers on a local calendar day.
   Future<DayTimelineData> getDayTimeline(String cameraId, DateTime localDay) async {
     final startLocal = DateTime(localDay.year, localDay.month, localDay.day);
     final endLocal = startLocal.add(const Duration(days: 1));
@@ -420,101 +449,89 @@ class BlueIrisClient {
     }
 
     final startSec = dayStartUtcMs ~/ 1000;
-    final endSec = dayEndUtcMs ~/ 1000;
+    final endSec = (dayEndUtcMs + 999) ~/ 1000;
+    const msecpp = 1000;
+    final baseMs = startSec * 1000;
 
     final segments = <TimelineSegment>[];
     final events = <TimelineEvent>[];
 
-    // 1. Fetch continuous recording clips (`cliplist`)
     try {
       final resp = await _postJson({
-        'cmd': 'cliplist',
-        'session': cur,
+        'cmd': 'timeline',
         'camera': cameraId,
         'startdate': startSec,
         'enddate': endSec,
-        'tiles': false,
+        'msecpp': msecpp,
+        'session': cur,
       });
       final data = resp['data'];
-      if (data is List) {
-        for (final item in data) {
-          if (item is! Map<String, dynamic>) continue;
-          final dateSec = (item['date'] as num?)?.toInt() ?? 0;
-          final msec = (item['msec'] as num?)?.toInt() ?? 0;
-          if (dateSec <= 0) continue;
-          final sMs = (dateSec * 1000).clamp(dayStartUtcMs, dayEndUtcMs);
-          final durMs = msec > 0 ? msec : 10000;
-          final eMs = (dateSec * 1000 + durMs).clamp(dayStartUtcMs, dayEndUtcMs);
-          if (eMs > sMs) {
+      if (data is Map<String, dynamic>) {
+        final clips = data['clips'];
+        if (clips is List) {
+          for (final c in clips) {
+            if (c is! Map<String, dynamic>) continue;
+            final x1 = (c['x1'] as num?)?.toInt() ?? 0;
+            final x2 = (c['x2'] as num?)?.toInt() ?? x1;
+            final sMs = (baseMs + x1 * msecpp).clamp(dayStartUtcMs, dayEndUtcMs);
+            final eMs = (baseMs + x2 * msecpp).clamp(sMs + msecpp, dayEndUtcMs);
             segments.add(TimelineSegment(startUtcMs: sMs, endUtcMs: eMs));
+          }
+        }
+
+        final alerts = data['alerts'];
+        if (alerts is List) {
+          const flagFlagged = 1 << 1;
+          const flagExternal = 1 << 20;
+          const flagPerson = 1 << 26;
+          const flagVehicle = 1 << 27;
+          const flagWildlife = 1 << 31;
+
+          for (final a in alerts) {
+            if (a is! Map<String, dynamic>) continue;
+            final x1 = (a['x1'] as num?)?.toInt() ?? 0;
+            final x2 = (a['x2'] as num?)?.toInt() ?? (x1 + 1);
+            final flags = (a['type'] as num?)?.toInt() ?? 0;
+            final sMs = (baseMs + x1 * msecpp).clamp(dayStartUtcMs, dayEndUtcMs);
+            final eMs = (baseMs + x2 * msecpp).clamp(sMs + msecpp, dayEndUtcMs);
+
+            final TimelineEventKind kind;
+            final String label;
+            if ((flags & flagPerson) != 0) {
+              kind = TimelineEventKind.person;
+              label = 'Person';
+            } else if ((flags & flagVehicle) != 0) {
+              kind = TimelineEventKind.vehicle;
+              label = 'Vehicle';
+            } else if ((flags & flagWildlife) != 0) {
+              kind = TimelineEventKind.animal;
+              label = 'Animal';
+            } else if ((flags & (flagFlagged | flagExternal)) != 0) {
+              kind = TimelineEventKind.alert;
+              label = 'Alert';
+            } else {
+              kind = TimelineEventKind.motion;
+              label = 'Motion';
+            }
+            events.add(TimelineEvent(utcMs: sMs, endUtcMs: eMs, kind: kind, label: label));
           }
         }
       }
     } catch (_) {}
 
-    // 2. Fetch motion & AI alerts (`alertlist`)
-    try {
-      final resp = await _postJson({
-        'cmd': 'alertlist',
-        'session': cur,
-        'camera': cameraId,
-        'startdate': startSec,
-        'enddate': endSec,
-      });
-      final data = resp['data'];
-      if (data is List) {
-        for (final item in data) {
-          if (item is! Map<String, dynamic>) continue;
-          final dateSec = (item['date'] as num?)?.toInt() ?? 0;
-          if (dateSec <= 0) continue;
-          final evUtcMs = dateSec * 1000;
-          if (evUtcMs < dayStartUtcMs || evUtcMs > dayEndUtcMs) continue;
-          final msec = (item['msec'] as num?)?.toInt() ?? 10000;
-          final memo = item['memo'] as String?;
-          final plate = item['plate'] as String?;
-          final parsed = AiMemoParser.parse(
-            memo,
-            plate: plate,
-            timestampUtc: DateTime.fromMillisecondsSinceEpoch(evUtcMs, isUtc: true),
-          );
-          final kind = TimelineEvent.kindFromAlert(parsed);
-          final label = parsed?.label ?? 'Motion';
-          events.add(TimelineEvent(
-            utcMs: evUtcMs,
-            endUtcMs: (evUtcMs + (msec > 0 ? msec : 10000)).clamp(dayStartUtcMs, dayEndUtcMs),
-            kind: kind,
-            label: label,
-          ));
-        }
-      }
-    } catch (_) {}
-
-    // Merge adjacent/overlapping recording segments
     segments.sort((a, b) => a.startUtcMs.compareTo(b.startUtcMs));
-    final merged = <TimelineSegment>[];
-    for (final seg in segments) {
-      if (merged.isEmpty || seg.startUtcMs > merged.last.endUtcMs + 3000) {
-        merged.add(seg);
-      } else if (seg.endUtcMs > merged.last.endUtcMs) {
-        merged[merged.length - 1] = TimelineSegment(
-          startUtcMs: merged.last.startUtcMs,
-          endUtcMs: seg.endUtcMs,
-        );
-      }
-    }
     events.sort((a, b) => a.utcMs.compareTo(b.utcMs));
 
     return DayTimelineData(
       localDay: startLocal,
       dayStartUtcMs: dayStartUtcMs,
       dayEndUtcMs: dayEndUtcMs,
-      segments: merged,
+      segments: segments,
       events: events,
     );
   }
 
-  /// Builds Blue Iris `/video/{cam}/2.0` recorded timeline playback stream URL.
-  /// Uses `d2w=0&decode=1` for clean full-frame hardware decoding at 0.5x–8x speed.
+  /// Builds Blue Iris's native `/time/{cam}` recorded playback stream URL (matching Desktop's proven engine).
   String buildTimelinePlaybackUrl(
     CameraInfo camera, {
     required int startUtcMs,
@@ -524,12 +541,22 @@ class BlueIrisClient {
   }) {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
-    final boxW = isCellular ? 1280 : (camera.isPanoramic ? 1920 : 1920);
-    final boxH = isCellular ? 720 : 1080;
-    final kbps = isCellular ? 1200 : 2800;
+    final clampedSpeed = speedPct.clamp(50, 800);
+    final boxW = isCellular ? 856 : 1280;
+    final boxH = isCellular ? 480 : 720;
+    final qVal = isCellular ? 32 : 35;
+    final kbps = isCellular ? 700 : 1400;
+    final subArg = clampedSpeed > 200 ? '&decode=-1' : '';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
-    return '$_baseUrl/video/$id/2.0?session=$s&opaque=$opaqueId&audio=0&stream=0&extend=2&d2w=0&decode=1'
-        '&time=$startUtcMs&speed=$speedPct&w=$w&h=$h&q=22&kbps=$kbps&gop=30&zfl=1&preset=1';
+    return '$_baseUrl/time/$id?session=$s&opaque=$opaqueId&pos=$startUtcMs&audio=0&stream=0'
+        '&q=$qVal&w=$w&h=$h&kbps=$kbps&gop=30&zfl=1&preset=1&speed=$clampedSpeed&skipdeadair=0&extend=2$subArg';
+  }
+
+  /// Isolated single-frame JPEG preview at a specific recorded UTC timestamp.
+  String buildTimelineJpegUrl(CameraInfo camera, int targetUtcMs) {
+    final s = _session ?? '';
+    final id = Uri.encodeComponent(camera.id);
+    return '$_baseUrl/time/$id?jpeg&isolate&pos=$targetUtcMs&session=$s&w=960&h=540&q=78&d2w=0';
   }
 
   static (int, int) _computeAspectPreservingSize(CameraInfo cam, int boxW, int boxH) {

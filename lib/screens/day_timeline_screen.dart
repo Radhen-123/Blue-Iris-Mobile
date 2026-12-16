@@ -10,8 +10,8 @@ import '../services/native_stream_bridge.dart';
 
 enum _EventFilter { all, motion, person, vehicle }
 
-/// Clean Day-Only Timeline Playback Screen — 100% shared codebase for iOS & Android.
-/// Uses the native zero-copy GPU hardware video engine (VideoToolbox on iOS / MediaCodec on Android).
+/// Clean, high-performance Day-Only Timeline Playback Screen.
+/// Single shared codebase for iOS & Android using native zero-copy GPU decoding (`/time/{cam}`).
 class DayTimelineScreen extends StatefulWidget {
   final BlueIrisClient client;
   final CameraInfo camera;
@@ -30,23 +30,29 @@ class DayTimelineScreen extends StatefulWidget {
 
 class _DayTimelineScreenState extends State<DayTimelineScreen> {
   static const List<int> _speedChoices = [50, 100, 200, 400, 800];
-  static const List<int> _windowMinutesChoices = [30, 120, 360, 1440]; // 30m, 2h, 6h, 24h
+  static const List<(int minutes, String label)> _rangeChoices = [
+    (30, '30m'),
+    (120, '2h'),
+    (360, '6h'),
+    (1440, '24h'),
+  ];
 
   final TransformationController _zoomController = TransformationController();
   final String _opaqueId = 'tl_${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
 
-  DateTime _selectedDay = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
-  DayTimelineData _timeline = DayTimelineData.empty(DateTime.now());
+  DateTime _selectedDay = _todayLocal();
+  Set<DateTime> _recordedDates = const {};
+  DayTimelineData _timeline = DayTimelineData.empty(_todayLocal());
   bool _loadingDay = true;
 
   NativeStreamHandle? _handle;
   StreamSubscription<NativeStreamEvent>? _eventSub;
   int _frameW = 1280;
   int _frameH = 720;
-  String _streamStatus = 'Connecting…';
+  String _streamStatus = 'Loading…';
 
   int _playheadUtcMs = DateTime.now().toUtc().millisecondsSinceEpoch;
-  int _windowMinutes = 120; // Default zoomed 2-hour window like our clean mockup
+  int _windowMinutes = 1440; // Default full 24h day view so the whole day is immediately visible
   int _speedPct = 100;
   bool _isPlaying = true;
   bool _isDragging = false;
@@ -55,6 +61,11 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   Timer? _clockTimer;
   DateTime _lastClockTick = DateTime.now();
 
+  static DateTime _todayLocal() {
+    final n = DateTime.now();
+    return DateTime(n.year, n.month, n.day);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -62,6 +73,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
     _eventSub = NativeStreamBridge.events.listen(_onNativeEvent);
     _clockTimer = Timer.periodic(const Duration(milliseconds: 250), (_) => _onClockTick());
+    _loadCalendarDates();
     _loadDay(_selectedDay);
   }
 
@@ -74,6 +86,13 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     super.dispose();
   }
 
+  Future<void> _loadCalendarDates() async {
+    final dates = await widget.client.getRecordedCalendarDates(widget.camera.id);
+    if (mounted) {
+      setState(() => _recordedDates = dates);
+    }
+  }
+
   void _onNativeEvent(NativeStreamEvent ev) {
     final h = _handle;
     if (h == null || ev.streamId != h.streamId || !mounted) return;
@@ -82,10 +101,8 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
         _frameW = ev.width!;
         _frameH = ev.height!;
       });
-    } else if (ev.type == 'status' && ev.statusText != null) {
-      if (ev.statusText != _streamStatus) {
-        setState(() => _streamStatus = ev.statusText!);
-      }
+    } else if (ev.type == 'status' && ev.statusText != null && ev.statusText != _streamStatus) {
+      setState(() => _streamStatus = ev.statusText!);
     }
   }
 
@@ -107,6 +124,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     setState(() {
       _selectedDay = cleanDay;
       _loadingDay = true;
+      _streamStatus = 'Loading timeline…';
     });
 
     final data = await widget.client.getDayTimeline(widget.camera.id, cleanDay);
@@ -114,7 +132,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
 
     int initialTarget;
     if (data.events.isNotEmpty) {
-      // Jump to the latest event (with 4s lead-in) for immediate useful playback
       initialTarget = (data.events.last.utcMs - 4000).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
     } else if (data.latestRecordedUtcMs != null) {
       initialTarget = (data.latestRecordedUtcMs! - 15000).clamp(data.dayStartUtcMs, data.dayEndUtcMs);
@@ -158,20 +175,20 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
       opaqueId: _opaqueId,
       isCellular: widget.isCellular,
     );
-    final fallbackUrl = widget.client.buildCompositorImageUrl(widget.camera);
+    final fallbackJpeg = widget.client.buildTimelineJpegUrl(widget.camera, target);
 
     if (_handle != null) {
       await NativeStreamBridge.updateStream(
         streamId: _handle!.streamId,
         url: url,
-        fallbackImageUrl: fallbackUrl,
+        fallbackImageUrl: fallbackJpeg,
       );
       return;
     }
 
     final created = await NativeStreamBridge.createStream(
       url: url,
-      fallbackImageUrl: fallbackUrl,
+      fallbackImageUrl: fallbackJpeg,
       width: _frameW.clamp(320, 1280),
       height: _frameH.clamp(180, 720),
       userAgent: BlueIrisClient.browserUserAgent,
@@ -250,37 +267,38 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     }
   }
 
-  Future<void> _pickDate() async {
-    final now = DateTime.now();
-    final picked = await showDatePicker(
+  void _stepDay(int deltaDays) {
+    final next = _selectedDay.add(Duration(days: deltaDays));
+    if (next.isAfter(_todayLocal())) return;
+    HapticFeedback.selectionClick();
+    _loadDay(next);
+  }
+
+  Future<void> _openCalendarSheet() async {
+    HapticFeedback.selectionClick();
+    final picked = await showModalBottomSheet<DateTime>(
       context: context,
-      initialDate: _selectedDay,
-      firstDate: now.subtract(const Duration(days: 365)),
-      lastDate: now,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _RecordedCalendarSheet(
+        selectedDay: _selectedDay,
+        recordedDates: _recordedDates,
+      ),
     );
     if (picked != null && mounted) {
       _loadDay(picked);
     }
   }
 
-  void _stepDay(int deltaDays) {
-    final next = _selectedDay.add(Duration(days: deltaDays));
-    final today = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
-    if (next.isAfter(today)) return;
-    HapticFeedback.selectionClick();
-    _loadDay(next);
-  }
-
   String _formatDateLabel(DateTime d) {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
+    final today = _todayLocal();
     final suffix = d == today
-        ? ', Today'
+        ? ' • Today'
         : d == today.subtract(const Duration(days: 1))
-            ? ', Yesterday'
+            ? ' • Yesterday'
             : '';
-    return '${months[d.month - 1]} ${d.day}$suffix';
+    return '${months[d.month - 1]} ${d.day}, ${d.year}$suffix';
   }
 
   String _formatTimeOfDay(int utcMs) {
@@ -297,10 +315,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     return '${dt.month}/${dt.day}/${dt.year}  ${_formatTimeOfDay(utcMs)}';
   }
 
-  String _formatSpeed(int pct) {
-    if (pct == 50) return '0.5×';
-    return '${pct ~/ 100}×';
-  }
+  String _formatSpeed(int pct) => pct == 50 ? '0.5×' : '${pct ~/ 100}×';
 
   @override
   Widget build(BuildContext context) {
@@ -310,18 +325,18 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     final onSurface = theme.colorScheme.onSurface;
     final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
     final surfaceBg = isDark ? const Color(0xFF0C0E14) : Colors.white;
-    final borderColor = isDark ? const Color(0xFF1F2430) : const Color(0xFFE2E8F0);
-    final today = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
-    final isToday = _selectedDay == today;
+    final cardBg = isDark ? const Color(0xFF141822) : const Color(0xFFF1F5F9);
+    final borderColor = isDark ? const Color(0xFF232938) : const Color(0xFFE2E8F0);
+    final isToday = _selectedDay == _todayLocal();
 
     return Scaffold(
       backgroundColor: isDark ? const Color(0xFF090B10) : const Color(0xFFF3F4F6),
       body: SafeArea(
         child: Column(
           children: [
-            // 1. Clean Top Header (< Live | Camera Name | Zoom Window) + Date Switcher Pill
+            // 1. Clean Top Header + Generous Date Selector Bar
             Container(
-              padding: const EdgeInsets.fromLTRB(6, 4, 10, 8),
+              padding: const EdgeInsets.fromLTRB(6, 4, 10, 10),
               decoration: BoxDecoration(
                 color: surfaceBg,
                 border: Border(bottom: BorderSide(color: borderColor, width: 0.8)),
@@ -335,7 +350,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         onPressed: () => Navigator.of(context).pop(),
                         icon: Icon(
                           isIos ? CupertinoIcons.back : Icons.arrow_back,
-                          size: isIos ? 20 : 20,
+                          size: 20,
                           color: isIos ? const Color(0xFF0284C7) : onSurface,
                         ),
                         label: Text(
@@ -356,75 +371,66 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                           style: TextStyle(color: onSurface, fontSize: 15.5, fontWeight: FontWeight.w700),
                         ),
                       ),
-                      // Timeline zoom window toggle (30m / 2h / 6h / 24h)
-                      GestureDetector(
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          final idx = _windowMinutesChoices.indexOf(_windowMinutes);
-                          final next = _windowMinutesChoices[(idx + 1) % _windowMinutesChoices.length];
-                          setState(() => _windowMinutes = next);
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-                          decoration: BoxDecoration(
-                            color: isDark ? const Color(0xFF171B24) : const Color(0xFFF1F5F9),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: borderColor),
-                          ),
-                          child: Text(
-                            _windowMinutes < 60 ? '${_windowMinutes}m' : '${_windowMinutes ~/ 60}h',
-                            style: TextStyle(color: onSurface, fontSize: 11.5, fontWeight: FontWeight.w700),
+                      const SizedBox(width: 64),
+                    ],
+                  ),
+                  // Full-width clear Date Picker bar (<  📅 Dec 16, 2026 • Today ▾  >)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _iconCircleBtn(
+                        icon: isIos ? CupertinoIcons.chevron_left : Icons.chevron_left,
+                        color: onSurface,
+                        bg: cardBg,
+                        border: borderColor,
+                        onTap: () => _stepDay(-1),
+                      ),
+                      const SizedBox(width: 8),
+                      Material(
+                        color: cardBg,
+                        borderRadius: BorderRadius.circular(20),
+                        child: InkWell(
+                          onTap: _openCalendarSheet,
+                          borderRadius: BorderRadius.circular(20),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(color: borderColor),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  isIos ? CupertinoIcons.calendar : Icons.calendar_today_rounded,
+                                  size: 15,
+                                  color: const Color(0xFFDC2626),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  _formatDateLabel(_selectedDay),
+                                  style: TextStyle(color: onSurface, fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
+                                  size: 16,
+                                  color: onSurfaceVariant,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
+                      const SizedBox(width: 8),
+                      _iconCircleBtn(
+                        icon: isIos ? CupertinoIcons.chevron_right : Icons.chevron_right,
+                        color: isToday ? onSurfaceVariant.withValues(alpha: 0.3) : onSurface,
+                        bg: cardBg,
+                        border: borderColor,
+                        onTap: isToday ? null : () => _stepDay(1),
+                      ),
                     ],
-                  ),
-                  const SizedBox(height: 2),
-                  // Date switcher pill (< Dec 16, Today >)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF151923) : const Color(0xFFF1F5F9),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: borderColor),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        GestureDetector(
-                          onTap: () => _stepDay(-1),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            child: Icon(
-                              isIos ? CupertinoIcons.chevron_left : Icons.chevron_left,
-                              size: 16,
-                              color: onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        GestureDetector(
-                          onTap: _pickDate,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                            child: Text(
-                              _formatDateLabel(_selectedDay),
-                              style: TextStyle(color: onSurface, fontSize: 12.5, fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                        ),
-                        GestureDetector(
-                          onTap: isToday ? null : () => _stepDay(1),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            child: Icon(
-                              isIos ? CupertinoIcons.chevron_right : Icons.chevron_right,
-                              size: 16,
-                              color: isToday ? onSurfaceVariant.withValues(alpha: 0.3) : onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
                   ),
                 ],
               ),
@@ -503,7 +509,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                       ),
                     ),
 
-                    // Loading / Seeking / Empty overlay
+                    // Loading / Seeking / Empty status overlay
                     if (_loadingDay || _streamStatus != 'Live')
                       Center(
                         child: Container(
@@ -538,9 +544,9 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
               ),
             ),
 
-            // 3. Clean Day-Only Timeline Scrubber + Filter Pills + Transport + Speed Bar
+            // 3. Clean Day-Only Timeline Panel
             Expanded(
-              flex: 4,
+              flex: 5,
               child: Container(
                 width: double.infinity,
                 color: surfaceBg,
@@ -548,38 +554,107 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    // Floating playhead time pill
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF171C27) : const Color(0xFFF1F5F9),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: borderColor),
-                      ),
-                      child: Text(
-                        _formatTimeOfDay(_playheadUtcMs),
-                        style: TextStyle(color: onSurface, fontSize: 12.5, fontWeight: FontWeight.w700),
-                      ),
+                    // Playhead time + Visible Time-Frame Range Selector (30m | 2h | 6h | 24h)
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: cardBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: borderColor),
+                          ),
+                          child: Text(
+                            _formatTimeOfDay(_playheadUtcMs),
+                            style: TextStyle(color: onSurface, fontSize: 12.5, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const Spacer(),
+                        Container(
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            color: cardBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: borderColor),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final (mins, lbl) in _rangeChoices)
+                                GestureDetector(
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    setState(() => _windowMinutes = mins);
+                                  },
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 140),
+                                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: _windowMinutes == mins
+                                          ? const Color(0xFFDC2626)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(7),
+                                    ),
+                                    child: Text(
+                                      lbl,
+                                      style: TextStyle(
+                                        color: _windowMinutes == mins ? Colors.white : onSurfaceVariant,
+                                        fontSize: 11.5,
+                                        fontWeight: _windowMinutes == mins ? FontWeight.w700 : FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
 
-                    // Interactive 24h Day Ruler (drag horizontally to scrub smoothly)
+                    // Interactive Ruler: Tap anywhere (in 24h) or drag smoothly to scrub!
                     SizedBox(
-                      height: 76,
+                      height: 78,
                       width: double.infinity,
                       child: LayoutBuilder(
                         builder: (context, constraints) {
                           final width = constraints.maxWidth.clamp(1.0, 4000.0);
+                          final isFullDay = _windowMinutes >= 1440;
                           final windowMs = _windowMinutes * 60 * 1000;
+
+                          int utcFromTapX(double localX) {
+                            final frac = (localX / width).clamp(0.0, 1.0);
+                            if (isFullDay) {
+                              return _timeline.dayStartUtcMs +
+                                  (frac * (_timeline.dayEndUtcMs - _timeline.dayStartUtcMs)).round();
+                            }
+                            final leftMs = _playheadUtcMs - windowMs ~/ 2;
+                            return (leftMs + (frac * windowMs).round())
+                                .clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
+                          }
+
                           return GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onHorizontalDragStart: (_) {
-                              setState(() => _isDragging = true);
+                            onTapUp: (details) {
+                              HapticFeedback.selectionClick();
+                              _seekToUtcMs(utcFromTapX(details.localPosition.dx), autoPlay: true);
+                            },
+                            onHorizontalDragStart: (details) {
+                              setState(() {
+                                _isDragging = true;
+                                if (isFullDay) {
+                                  _playheadUtcMs = utcFromTapX(details.localPosition.dx);
+                                }
+                              });
                             },
                             onHorizontalDragUpdate: (details) {
-                              final deltaMs = (-details.delta.dx / width * windowMs).round();
-                              final next = (_playheadUtcMs + deltaMs)
-                                  .clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
-                              setState(() => _playheadUtcMs = next);
+                              if (isFullDay) {
+                                setState(() => _playheadUtcMs = utcFromTapX(details.localPosition.dx));
+                              } else {
+                                final deltaMs = (-details.delta.dx / width * windowMs).round();
+                                final next = (_playheadUtcMs + deltaMs)
+                                    .clamp(_timeline.dayStartUtcMs, _timeline.dayEndUtcMs);
+                                setState(() => _playheadUtcMs = next);
+                              }
                             },
                             onHorizontalDragEnd: (_) {
                               setState(() => _isDragging = false);
@@ -591,6 +666,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                                 filteredEvents: _filteredEvents,
                                 playheadUtcMs: _playheadUtcMs,
                                 windowMs: windowMs,
+                                isFullDay: isFullDay,
                                 isDark: isDark,
                               ),
                             ),
@@ -629,8 +705,8 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         GestureDetector(
                           onTap: _togglePlayPause,
                           child: Container(
-                            width: 54,
-                            height: 54,
+                            width: 52,
+                            height: 52,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: const Color(0xFFDC2626),
@@ -644,7 +720,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                             child: Icon(
                               _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                               color: Colors.white,
-                              size: 30,
+                              size: 28,
                             ),
                           ),
                         ),
@@ -667,7 +743,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                     Container(
                       padding: const EdgeInsets.all(3),
                       decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF141822) : const Color(0xFFF1F5F9),
+                        color: cardBg,
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: borderColor),
                       ),
@@ -707,6 +783,28 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     );
   }
 
+  Widget _iconCircleBtn({
+    required IconData icon,
+    required Color color,
+    required Color bg,
+    required Color border,
+    required VoidCallback? onTap,
+  }) {
+    return Material(
+      color: bg,
+      shape: CircleBorder(side: BorderSide(color: border)),
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const CircleBorder(),
+        child: SizedBox(
+          width: 34,
+          height: 34,
+          child: Icon(icon, size: 18, color: color),
+        ),
+      ),
+    );
+  }
+
   Widget _filterChip(String label, _EventFilter value, bool isDark, Color onSurface, Color borderColor) {
     final active = _filter == value;
     return GestureDetector(
@@ -722,9 +820,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
               ? const Color(0xFFDC2626).withValues(alpha: isDark ? 0.25 : 0.14)
               : (isDark ? const Color(0xFF151923) : const Color(0xFFF8FAFC)),
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: active ? const Color(0xFFDC2626) : borderColor,
-          ),
+          border: Border.all(color: active ? const Color(0xFFDC2626) : borderColor),
         ),
         child: Text(
           label,
@@ -739,11 +835,200 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   }
 }
 
+/// Custom Calendar Bottom Sheet with amber dots on every date that has Blue Iris recordings.
+/// Works identically and reliably on both iOS and Android in Light & Dark modes.
+class _RecordedCalendarSheet extends StatefulWidget {
+  final DateTime selectedDay;
+  final Set<DateTime> recordedDates;
+
+  const _RecordedCalendarSheet({
+    required this.selectedDay,
+    required this.recordedDates,
+  });
+
+  @override
+  State<_RecordedCalendarSheet> createState() => _RecordedCalendarSheetState();
+}
+
+class _RecordedCalendarSheetState extends State<_RecordedCalendarSheet> {
+  late DateTime _visibleMonth;
+
+  @override
+  void initState() {
+    super.initState();
+    _visibleMonth = DateTime(widget.selectedDay.year, widget.selectedDay.month, 1);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final sheetBg = isDark ? const Color(0xFF11151E) : Colors.white;
+    final onSurface = theme.colorScheme.onSurface;
+    final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
+    final borderColor = isDark ? const Color(0xFF242B3B) : const Color(0xFFE2E8F0);
+
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final daysInMonth = DateTime(_visibleMonth.year, _visibleMonth.month + 1, 0).day;
+    final firstWeekday = _visibleMonth.weekday % 7; // Sunday = 0
+    const months = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
+    const weekdays = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+
+    return Container(
+      decoration: BoxDecoration(
+        color: sheetBg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+        border: Border(top: BorderSide(color: borderColor)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Month header + Today button
+              Row(
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.chevron_left, color: onSurface),
+                    onPressed: () => setState(() {
+                      _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month - 1, 1);
+                    }),
+                  ),
+                  Expanded(
+                    child: Text(
+                      '${months[_visibleMonth.month - 1]} ${_visibleMonth.year}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: onSurface, fontSize: 16, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.chevron_right, color: onSurface),
+                    onPressed: (_visibleMonth.year == today.year && _visibleMonth.month >= today.month)
+                        ? null
+                        : () => setState(() {
+                              _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month + 1, 1);
+                            }),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(today),
+                    child: const Text('Today', style: TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w700)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+
+              // Weekday labels
+              Row(
+                children: [
+                  for (final wd in weekdays)
+                    Expanded(
+                      child: Center(
+                        child: Text(
+                          wd,
+                          style: TextStyle(color: onSurfaceVariant, fontSize: 11.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+
+              // Month day grid
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 7,
+                  mainAxisSpacing: 4,
+                  crossAxisSpacing: 4,
+                ),
+                itemCount: firstWeekday + daysInMonth,
+                itemBuilder: (context, idx) {
+                  if (idx < firstWeekday) return const SizedBox.shrink();
+                  final dayNum = idx - firstWeekday + 1;
+                  final date = DateTime(_visibleMonth.year, _visibleMonth.month, dayNum);
+                  final isFuture = date.isAfter(today);
+                  final isSelected = date == widget.selectedDay;
+                  final hasRec = widget.recordedDates.contains(date);
+
+                  return GestureDetector(
+                    onTap: isFuture ? null : () => Navigator.of(context).pop(date),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: isSelected
+                            ? const Color(0xFFDC2626)
+                            : hasRec
+                                ? const Color(0xFFF59E0B).withValues(alpha: isDark ? 0.16 : 0.14)
+                                : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                        border: date == today && !isSelected
+                            ? Border.all(color: onSurfaceVariant.withValues(alpha: 0.5))
+                            : null,
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            '$dayNum',
+                            style: TextStyle(
+                              color: isSelected
+                                  ? Colors.white
+                                  : isFuture
+                                      ? onSurfaceVariant.withValues(alpha: 0.3)
+                                      : onSurface,
+                              fontSize: 13.5,
+                              fontWeight: (isSelected || hasRec) ? FontWeight.w700 : FontWeight.w400,
+                            ),
+                          ),
+                          if (hasRec)
+                            Container(
+                              margin: const EdgeInsets.only(top: 2),
+                              width: 5,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: isSelected ? Colors.white : const Color(0xFFF59E0B),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF59E0B)),
+                  ),
+                  const SizedBox(width: 6),
+                  Text('Dates with recorded footage', style: TextStyle(color: onSurfaceVariant, fontSize: 11.5)),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DayTimelinePainter extends CustomPainter {
   final DayTimelineData timeline;
   final List<TimelineEvent> filteredEvents;
   final int playheadUtcMs;
   final int windowMs;
+  final bool isFullDay;
   final bool isDark;
 
   _DayTimelinePainter({
@@ -751,25 +1036,25 @@ class _DayTimelinePainter extends CustomPainter {
     required this.filteredEvents,
     required this.playheadUtcMs,
     required this.windowMs,
+    required this.isFullDay,
     required this.isDark,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final centerX = size.width / 2;
-    final leftUtcMs = playheadUtcMs - windowMs ~/ 2;
-    final rightUtcMs = playheadUtcMs + windowMs ~/ 2;
+    final leftUtcMs = isFullDay ? timeline.dayStartUtcMs : (playheadUtcMs - windowMs ~/ 2);
+    final rightUtcMs = isFullDay ? timeline.dayEndUtcMs : (playheadUtcMs + windowMs ~/ 2);
+    final spanMs = (rightUtcMs - leftUtcMs).clamp(1, 24 * 3600 * 1000);
 
-    double xFor(int utcMs) => ((utcMs - leftUtcMs) / windowMs) * size.width;
+    double xFor(int utcMs) => ((utcMs - leftUtcMs) / spanMs) * size.width;
 
-    final trackTop = 18.0;
-    final trackHeight = 26.0;
+    const trackTop = 18.0;
+    const trackHeight = 28.0;
     final trackRect = RRect.fromRectAndRadius(
       Rect.fromLTWH(0, trackTop, size.width, trackHeight),
-      const Radius.circular(6),
+      const Radius.circular(7),
     );
 
-    // Base track background
     canvas.drawRRect(
       trackRect,
       Paint()..color = isDark ? const Color(0xFF161C28) : const Color(0xFFE2E8F0),
@@ -777,6 +1062,8 @@ class _DayTimelinePainter extends CustomPainter {
 
     // Continuous recorded footage bars (deep blue)
     final segPaint = Paint()..color = isDark ? const Color(0xFF1E3A5F) : const Color(0xFF93C5FD);
+    canvas.save();
+    canvas.clipRRect(trackRect);
     for (final seg in timeline.segments) {
       if (seg.endUtcMs < leftUtcMs || seg.startUtcMs > rightUtcMs) continue;
       final x1 = xFor(seg.startUtcMs).clamp(0.0, size.width);
@@ -802,34 +1089,37 @@ class _DayTimelinePainter extends CustomPainter {
         Paint()..color = color,
       );
     }
+    canvas.restore();
 
-    // Subtle ruler ticks & time labels below track
+    // Ruler ticks & crisp time labels
     final tickPaint = Paint()
       ..color = isDark ? const Color(0xFF3B4354) : const Color(0xFF94A3B8)
       ..strokeWidth = 1.0;
 
-    final stepMin = windowMs <= 30 * 60 * 1000
-        ? 5
-        : windowMs <= 120 * 60 * 1000
-            ? 30
-            : windowMs <= 360 * 60 * 1000
-                ? 60
-                : 240;
+    final stepMin = isFullDay
+        ? 240 // Every 4 hours across 24h (12a, 4a, 8a, 12p, 4p, 8p)
+        : windowMs <= 30 * 60 * 1000
+            ? 5
+            : windowMs <= 120 * 60 * 1000
+                ? 30
+                : 60;
     final stepMs = stepMin * 60 * 1000;
-    final firstTickMs = ((leftUtcMs ~/ stepMs) + 1) * stepMs;
+    final firstTickMs = isFullDay ? timeline.dayStartUtcMs : (((leftUtcMs ~/ stepMs) + 1) * stepMs);
 
     for (int t = firstTickMs; t <= rightUtcMs; t += stepMs) {
       final x = xFor(t);
-      canvas.drawLine(Offset(x, trackTop - 8), Offset(x, trackTop - 2), tickPaint);
-      canvas.drawLine(Offset(x, trackTop + trackHeight + 2), Offset(x, trackTop + trackHeight + 8), tickPaint);
+      if (x < 6 || x > size.width - 6) continue;
+      canvas.drawLine(Offset(x, trackTop - 7), Offset(x, trackTop - 2), tickPaint);
+      canvas.drawLine(Offset(x, trackTop + trackHeight + 2), Offset(x, trackTop + trackHeight + 7), tickPaint);
 
       final local = DateTime.fromMillisecondsSinceEpoch(t, isUtc: true).toLocal();
       final h12 = local.hour % 12 == 0 ? 12 : local.hour % 12;
       final mm = local.minute.toString().padLeft(2, '0');
       final ampm = local.hour >= 12 ? 'PM' : 'AM';
+      final labelText = isFullDay ? '$h12$ampm' : '$h12:$mm $ampm';
       final tp = TextPainter(
         text: TextSpan(
-          text: '$h12:$mm $ampm',
+          text: labelText,
           style: TextStyle(
             color: isDark ? const Color(0xFF9CA3AF) : const Color(0xFF64748B),
             fontSize: 10,
@@ -838,16 +1128,17 @@ class _DayTimelinePainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      tp.paint(canvas, Offset(x - tp.width / 2, trackTop + trackHeight + 10));
+      tp.paint(canvas, Offset((x - tp.width / 2).clamp(0.0, size.width - tp.width), trackTop + trackHeight + 10));
     }
 
-    // Glowing Red center playhead needle
+    // Glowing Red playhead needle (tracks actual position in 24h mode, centered in zoomed modes)
+    final playheadX = isFullDay ? xFor(playheadUtcMs).clamp(2.0, size.width - 2.0) : size.width / 2;
     canvas.drawLine(
-      Offset(centerX, 4),
-      Offset(centerX, trackTop + trackHeight + 10),
+      Offset(playheadX, 4),
+      Offset(playheadX, trackTop + trackHeight + 10),
       Paint()
         ..color = const Color(0xFFEF4444)
-        ..strokeWidth = 2.5
+        ..strokeWidth = 2.6
         ..strokeCap = StrokeCap.round,
     );
   }
@@ -856,6 +1147,7 @@ class _DayTimelinePainter extends CustomPainter {
   bool shouldRepaint(covariant _DayTimelinePainter oldDelegate) {
     return oldDelegate.playheadUtcMs != playheadUtcMs ||
         oldDelegate.windowMs != windowMs ||
+        oldDelegate.isFullDay != isFullDay ||
         oldDelegate.timeline != timeline ||
         oldDelegate.filteredEvents.length != filteredEvents.length ||
         oldDelegate.isDark != isDark;
