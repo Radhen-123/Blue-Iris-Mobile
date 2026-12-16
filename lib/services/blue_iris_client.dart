@@ -22,6 +22,9 @@ class BlueIrisClient {
   String? _session;
   String _systemName = 'Blue Iris';
   String _serverVersion = '';
+  List<String> _profileNames = const [];
+  int _activeProfileIndex = -1;
+  int _activeProfileLock = 0;
   String? _lastError;
   bool _usingLanEndpoint = false;
   DateTime _nextReconnectAllowedAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -40,6 +43,19 @@ class BlueIrisClient {
   bool get isAuthenticated => _session != null && _session!.isNotEmpty;
   String get systemName => _systemName;
   String get serverVersion => _serverVersion;
+  List<String> get profileNames => _profileNames;
+  int get activeProfileIndex => _activeProfileIndex;
+  int get activeProfileLock => _activeProfileLock;
+  String get activeProfileName {
+    if (_activeProfileIndex >= 0 &&
+        _activeProfileIndex < _profileNames.length &&
+        _profileNames[_activeProfileIndex].trim().isNotEmpty) {
+      return _profileNames[_activeProfileIndex].trim();
+    }
+    if (_activeProfileIndex == 0) return 'Inactive';
+    if (_activeProfileIndex > 0) return 'Profile $_activeProfileIndex';
+    return 'Profile';
+  }
   String? get lastError => _lastError;
   bool get usingLanEndpoint => _usingLanEndpoint;
   bool get isBackingOff => DateTime.now().isBefore(_nextReconnectAllowedAt);
@@ -112,6 +128,10 @@ class BlueIrisClient {
             _systemName = sysName;
           }
           _serverVersion = (data['version'] as String?) ?? '';
+          final rawProfiles = data['profiles'];
+          if (rawProfiles is List) {
+            _profileNames = rawProfiles.map((e) => (e?.toString() ?? '').trim()).toList();
+          }
         }
         _consecutiveFailures = 0;
         _nextReconnectAllowedAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -153,6 +173,7 @@ class BlueIrisClient {
       try {
         final resp = await _postJson({'cmd': 'status', 'session': cur});
         if (resp['result'] == 'success') {
+          _parseStatusProfileData(resp);
           _consecutiveFailures = 0;
           return true;
         }
@@ -161,6 +182,53 @@ class BlueIrisClient {
       }
     }
     return authenticate();
+  }
+
+  void _parseStatusProfileData(Map<String, dynamic> resp) {
+    final data = resp['data'];
+    if (data is! Map<String, dynamic>) return;
+    final prof = data['profile'];
+    if (prof is num) {
+      _activeProfileIndex = prof.toInt();
+    } else if (prof is String) {
+      _activeProfileIndex = int.tryParse(prof) ?? _activeProfileIndex;
+    }
+    final lock = data['lock'];
+    if (lock is num) {
+      _activeProfileLock = lock.toInt();
+    } else if (lock is String) {
+      _activeProfileLock = int.tryParse(lock) ?? _activeProfileLock;
+    }
+  }
+
+  Future<bool> refreshProfileStatus() async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return false;
+    try {
+      final resp = await _postJson({'cmd': 'status', 'session': cur});
+      if (resp['result'] == 'success') {
+        _parseStatusProfileData(resp);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Switches the active Blue Iris profile (`lockMode`: 0=Auto Schedule, 1=Temp, 2=Hold).
+  Future<bool> setProfile(int profileIndex, {int lockMode = 2}) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return false;
+    try {
+      final payload = lockMode == 0
+          ? <String, dynamic>{'cmd': 'status', 'session': cur, 'lock': 0}
+          : <String, dynamic>{'cmd': 'status', 'session': cur, 'profile': profileIndex, 'lock': lockMode};
+      final resp = await _postJson(payload);
+      if (resp['result'] == 'success') {
+        _parseStatusProfileData(resp);
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   Future<List<CameraInfo>> getCameras() async {

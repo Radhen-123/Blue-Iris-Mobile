@@ -270,10 +270,10 @@ class _SiteFormScreenState extends State<SiteFormScreen> {
                     ),
                     const SizedBox(height: 10),
 
-                    SwitchListTile(
+                    SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       title: Text('Use HTTPS', style: TextStyle(color: onSurface, fontSize: 13.5)),
-                      activeThumbColor: const Color(0xFFDC2626),
+                      activeColor: const Color(0xFFDC2626),
                       value: _useHttps,
                       onChanged: (v) => setState(() => _useHttps = v),
                     ),

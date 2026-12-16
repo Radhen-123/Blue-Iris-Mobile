@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/camera_info.dart';
@@ -326,23 +328,57 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                         padding: const EdgeInsets.only(right: 6),
                         child: _hudChip('1× Reset', onTap: () => _setZoomScale(1.0)),
                       ),
-                    PopupMenuButton<VideoQuality>(
-                      color: const Color(0xFF141821),
-                      onSelected: (q) => setState(() => _selectedQuality = q),
-                      itemBuilder: (_) => qualityOptions
-                          .map((q) => PopupMenuItem(
-                                value: q,
-                                child: Text(
-                                  q.label,
-                                  style: TextStyle(
-                                    color: q == _selectedQuality ? const Color(0xFFEF4444) : Colors.white,
-                                    fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
+                    if (defaultTargetPlatform == TargetPlatform.iOS)
+                      _hudChip(
+                        '${_selectedQuality.label} ▾',
+                        onTap: () {
+                          showCupertinoModalPopup<void>(
+                            context: context,
+                            builder: (ctx) => CupertinoActionSheet(
+                              title: const Text('Stream Quality'),
+                              actions: [
+                                for (final q in qualityOptions)
+                                  CupertinoActionSheetAction(
+                                    onPressed: () {
+                                      Navigator.of(ctx).pop();
+                                      setState(() => _selectedQuality = q);
+                                    },
+                                    child: Text(
+                                      q == _selectedQuality ? '✓ ${q.label}' : q.label,
+                                      style: TextStyle(
+                                        color: q == _selectedQuality ? const Color(0xFFEF4444) : null,
+                                        fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
+                                      ),
+                                    ),
                                   ),
-                                ),
-                              ))
-                          .toList(),
-                      child: _hudChip('${_selectedQuality.label} ▾'),
-                    ),
+                              ],
+                              cancelButton: CupertinoActionSheetAction(
+                                isDefaultAction: true,
+                                onPressed: () => Navigator.of(ctx).pop(),
+                                child: const Text('Cancel'),
+                              ),
+                            ),
+                          );
+                        },
+                      )
+                    else
+                      PopupMenuButton<VideoQuality>(
+                        color: const Color(0xFF141821),
+                        onSelected: (q) => setState(() => _selectedQuality = q),
+                        itemBuilder: (_) => qualityOptions
+                            .map((q) => PopupMenuItem(
+                                  value: q,
+                                  child: Text(
+                                    q.label,
+                                    style: TextStyle(
+                                      color: q == _selectedQuality ? const Color(0xFFEF4444) : Colors.white,
+                                      fontWeight: q == _selectedQuality ? FontWeight.w700 : FontWeight.w400,
+                                    ),
+                                  ),
+                                ))
+                            .toList(),
+                        child: _hudChip('${_selectedQuality.label} ▾'),
+                      ),
                   ],
                 ),
               ),

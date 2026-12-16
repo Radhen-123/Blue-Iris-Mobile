@@ -1,3 +1,5 @@
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
@@ -21,6 +23,15 @@ class SignalDirectApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
+    final pageTransitions = const PageTransitionsTheme(
+      builders: {
+        TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+        TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+        TargetPlatform.android: PredictiveBackPageTransitionsBuilder(),
+      },
+    );
+
     return MaterialApp(
       title: 'Signal Direct',
       debugShowCheckedModeBanner: false,
@@ -28,7 +39,14 @@ class SignalDirectApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.light,
-        scaffoldBackgroundColor: const Color(0xFFF3F4F6),
+        splashFactory: isIos ? NoSplash.splashFactory : InkSparkle.splashFactory,
+        highlightColor: isIos ? Colors.transparent : null,
+        pageTransitionsTheme: pageTransitions,
+        cupertinoOverrideTheme: const CupertinoThemeData(
+          brightness: Brightness.light,
+          primaryColor: Color(0xFFDC2626),
+        ),
+        scaffoldBackgroundColor: isIos ? const Color(0xFFF2F2F7) : const Color(0xFFF3F4F6),
         colorScheme: const ColorScheme.light(
           primary: Color(0xFFDC2626),
           secondary: Color(0xFF0284C7),
@@ -47,6 +65,13 @@ class SignalDirectApp extends StatelessWidget {
       darkTheme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
+        splashFactory: isIos ? NoSplash.splashFactory : InkSparkle.splashFactory,
+        highlightColor: isIos ? Colors.transparent : null,
+        pageTransitionsTheme: pageTransitions,
+        cupertinoOverrideTheme: const CupertinoThemeData(
+          brightness: Brightness.dark,
+          primaryColor: Color(0xFFDC2626),
+        ),
         scaffoldBackgroundColor: Colors.black,
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFFDC2626),
@@ -171,7 +196,11 @@ class _BootstrapGateState extends State<_BootstrapGate> {
     if (_loading) {
       return Scaffold(
         backgroundColor: theme.scaffoldBackgroundColor,
-        body: const Center(child: CircularProgressIndicator(color: Color(0xFFDC2626))),
+        body: Center(
+          child: defaultTargetPlatform == TargetPlatform.iOS
+              ? const CupertinoActivityIndicator(radius: 13)
+              : const CircularProgressIndicator(color: Color(0xFFDC2626)),
+        ),
       );
     }
 

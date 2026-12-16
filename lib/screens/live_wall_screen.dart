@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/camera_info.dart';
 import '../models/site_profile.dart';
@@ -48,6 +51,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   bool _appActive = true;
   bool _inSolo = false;
   bool _biometricLockEnabled = false;
+  bool _switchingProfile = false;
   int _streamEpoch = 0;
   int _connectGeneration = 0;
 
@@ -170,6 +174,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     }
 
     final cams = await _client.getCameras();
+    await _client.refreshProfileStatus();
     if (!mounted || gen != _connectGeneration) return;
 
     setState(() {
@@ -183,14 +188,17 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   Future<void> _runKeepAlive() async {
     if (!_appActive || _connecting) return;
     final ok = await _client.keepAlive();
-    if (ok && _cameras.isEmpty && mounted) {
-      final cams = await _client.getCameras();
-      if (mounted && cams.isNotEmpty) {
-        setState(() {
-          _cameras = cams;
-          _connectionError = null;
-          _streamEpoch++;
-        });
+    if (ok && mounted) {
+      setState(() {});
+      if (_cameras.isEmpty) {
+        final cams = await _client.getCameras();
+        if (mounted && cams.isNotEmpty) {
+          setState(() {
+            _cameras = cams;
+            _connectionError = null;
+            _streamEpoch++;
+          });
+        }
       }
     }
   }
@@ -292,6 +300,156 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     await _connectActiveSite(clearExistingCameras: true);
   }
 
+  List<(int, String)> _buildProfileChoices() {
+    final choices = <(int, String)>[];
+    final maxCount = _client.profileNames.length > 8 ? _client.profileNames.length : 8;
+    for (int i = 0; i < maxCount; i++) {
+      final raw = i < _client.profileNames.length ? _client.profileNames[i].trim() : '';
+      if (raw.isEmpty) {
+        if (i == 0) {
+          choices.add((0, 'Inactive'));
+        }
+        continue;
+      }
+      choices.add((i, raw));
+    }
+    return choices;
+  }
+
+  Future<void> _applyProfileChange(int profileIndex, {int lockMode = 2}) async {
+    if (_switchingProfile) return;
+    HapticFeedback.selectionClick();
+    setState(() => _switchingProfile = true);
+    try {
+      await _client.setProfile(profileIndex, lockMode: lockMode);
+    } finally {
+      if (mounted) setState(() => _switchingProfile = false);
+    }
+  }
+
+  void _showProfilePicker() {
+    if (!_client.isAuthenticated || _connecting) return;
+    final choices = _buildProfileChoices();
+    final activeIdx = _client.activeProfileIndex;
+    final activeLock = _client.activeProfileLock;
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
+
+    if (isIos) {
+      showCupertinoModalPopup<void>(
+        context: context,
+        builder: (ctx) => CupertinoActionSheet(
+          title: const Text('Blue Iris Profile'),
+          message: Text(
+            'Active: ${_client.activeProfileName} (${activeLock == 2 ? 'Hold' : activeLock == 1 ? 'Temp' : 'Auto Schedule'})',
+          ),
+          actions: [
+            for (final (idx, name) in choices)
+              CupertinoActionSheetAction(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  _applyProfileChange(idx, lockMode: 2);
+                },
+                child: Text(
+                  idx == activeIdx ? '✓ $name' : name,
+                  style: TextStyle(
+                    fontWeight: idx == activeIdx ? FontWeight.w700 : FontWeight.w400,
+                    color: idx == activeIdx ? const Color(0xFF10B981) : null,
+                  ),
+                ),
+              ),
+            CupertinoActionSheetAction(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _applyProfileChange(activeIdx >= 0 ? activeIdx : 1, lockMode: 0);
+              },
+              child: Text(
+                activeLock == 0 ? '✓ Resume Auto Schedule' : 'Resume Auto Schedule',
+                style: const TextStyle(color: Color(0xFF0284C7)),
+              ),
+            ),
+          ],
+          cancelButton: CupertinoActionSheetAction(
+            isDefaultAction: true,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final sheetBg = isDark ? const Color(0xFF11141C) : Colors.white;
+    final dividerColor = isDark ? const Color(0xFF232836) : const Color(0xFFE5E7EB);
+    final primaryText = theme.colorScheme.onSurface;
+    final secondaryText = theme.colorScheme.onSurfaceVariant;
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: sheetBg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text('Blue Iris Profile', style: TextStyle(color: primaryText, fontSize: 16, fontWeight: FontWeight.w700)),
+                  const Spacer(),
+                  Text(
+                    activeLock == 2 ? 'Hold' : activeLock == 1 ? 'Temp' : 'Auto',
+                    style: TextStyle(color: secondaryText, fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+              Divider(color: dividerColor, height: 14),
+              for (final (idx, name) in choices)
+                ListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                  leading: Icon(
+                    idx == activeIdx ? Icons.check_circle : Icons.radio_button_unchecked,
+                    color: idx == activeIdx ? const Color(0xFF10B981) : secondaryText,
+                    size: 20,
+                  ),
+                  title: Text(
+                    name,
+                    style: TextStyle(
+                      color: primaryText,
+                      fontWeight: idx == activeIdx ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                  subtitle: Text('Profile $idx', style: TextStyle(color: secondaryText, fontSize: 11.5)),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _applyProfileChange(idx, lockMode: 2);
+                  },
+                ),
+              Divider(color: dividerColor, height: 12),
+              ListTile(
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: const Icon(Icons.schedule_rounded, color: Color(0xFF0284C7), size: 20),
+                title: const Text('Resume Auto Schedule', style: TextStyle(color: Color(0xFF0284C7), fontWeight: FontWeight.w600)),
+                trailing: activeLock == 0 ? const Icon(Icons.check, color: Color(0xFF0284C7), size: 18) : null,
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _applyProfileChange(activeIdx >= 0 ? activeIdx : 1, lockMode: 0);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _showSiteSheet() {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
@@ -369,10 +527,10 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                   );
                 }),
                 Divider(color: dividerColor, height: 14),
-                SwitchListTile(
+                SwitchListTile.adaptive(
                   contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   title: Text('Require Face ID / Fingerprint', style: TextStyle(color: primaryText, fontSize: 13.5)),
-                  activeThumbColor: const Color(0xFFDC2626),
+                  activeColor: const Color(0xFFDC2626),
                   value: _biometricLockEnabled,
                   onChanged: (v) async {
                     setState(() => _biometricLockEnabled = v);
@@ -392,6 +550,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
     final onSurface = theme.colorScheme.onSurface;
     final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
 
@@ -407,12 +566,13 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
               : AppBar(
                   backgroundColor: theme.appBarTheme.backgroundColor,
                   elevation: 0,
-                  bottom: isDark
-                      ? null
-                      : PreferredSize(
-                          preferredSize: const Size.fromHeight(1),
-                          child: Container(height: 1, color: const Color(0xFFE5E7EB)),
-                        ),
+                  bottom: PreferredSize(
+                    preferredSize: const Size.fromHeight(0.8),
+                    child: Container(
+                      height: 0.8,
+                      color: isDark ? const Color(0xFF1F2430) : const Color(0xFFE5E7EB),
+                    ),
+                  ),
                   titleSpacing: 12,
                   title: GestureDetector(
                     onTap: _showSiteSheet,
@@ -440,7 +600,11 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                       style: TextStyle(color: onSurface, fontSize: 14.5, fontWeight: FontWeight.w700),
                                     ),
                                   ),
-                                  Icon(Icons.keyboard_arrow_down, color: onSurfaceVariant, size: 18),
+                                  Icon(
+                                    isIos ? CupertinoIcons.chevron_down : Icons.keyboard_arrow_down,
+                                    color: onSurfaceVariant,
+                                    size: isIos ? 14 : 18,
+                                  ),
                                 ],
                               ),
                               Text(
@@ -456,16 +620,87 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     ),
                   ),
                   actions: [
+                    // Blue Iris Profile Switcher pill at top
+                    if (_client.isAuthenticated && _client.activeProfileIndex >= 0)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: Center(
+                          child: GestureDetector(
+                            onTap: _showProfilePicker,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: isDark ? const Color(0xFF171B24) : const Color(0xFFF1F5F9),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isDark ? const Color(0xFF2B3242) : const Color(0xFFCBD5E1),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (_switchingProfile)
+                                    SizedBox(
+                                      width: 10,
+                                      height: 10,
+                                      child: isIos
+                                          ? const CupertinoActivityIndicator(radius: 5)
+                                          : const CircularProgressIndicator(strokeWidth: 1.6, color: Color(0xFF10B981)),
+                                    )
+                                  else
+                                    Container(
+                                      width: 7,
+                                      height: 7,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: _client.activeProfileIndex == 0
+                                            ? const Color(0xFF6B7280)
+                                            : const Color(0xFF10B981),
+                                      ),
+                                    ),
+                                  const SizedBox(width: 5),
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(maxWidth: 82),
+                                    child: Text(
+                                      _client.activeProfileName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: onSurface,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
+                                    color: onSurfaceVariant,
+                                    size: isIos ? 12 : 16,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     IconButton(
                       icon: Icon(
-                        _viewMode == LiveViewMode.grid ? Icons.view_agenda_outlined : Icons.grid_view_rounded,
+                        _viewMode == LiveViewMode.grid
+                            ? (isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined)
+                            : (isIos ? CupertinoIcons.square_grid_2x2 : Icons.grid_view_rounded),
                         color: onSurface,
+                        size: isIos ? 20 : 22,
                       ),
                       tooltip: _viewMode == LiveViewMode.grid ? 'Switch to List View' : 'Switch to Grid View',
                       onPressed: _toggleViewMode,
                     ),
                     IconButton(
-                      icon: Icon(Icons.refresh, color: onSurface),
+                      icon: Icon(
+                        isIos ? CupertinoIcons.refresh : Icons.refresh,
+                        color: onSurface,
+                        size: isIos ? 20 : 22,
+                      ),
                       tooltip: 'Reconnect & refresh',
                       onPressed: () => _connectActiveSite(clearExistingCameras: true),
                     ),
@@ -492,7 +727,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const CircularProgressIndicator(color: Color(0xFFDC2626)),
+            defaultTargetPlatform == TargetPlatform.iOS
+                ? const CupertinoActivityIndicator(radius: 13)
+                : const CircularProgressIndicator(color: Color(0xFFDC2626)),
             const SizedBox(height: 12),
             Text('Connecting to Blue Iris…', style: TextStyle(color: onSurfaceVariant, fontSize: 13)),
           ],
