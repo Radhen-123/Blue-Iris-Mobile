@@ -225,8 +225,15 @@ class BlueIrisClient {
           ? <String, dynamic>{'cmd': 'status', 'session': cur, 'lock': 0}
           : <String, dynamic>{'cmd': 'status', 'session': cur, 'profile': profileIndex, 'lock': lockMode};
       final resp = await _postJson(payload);
+      _parseStatusProfileData(resp);
       if (resp['result'] == 'success') {
-        _parseStatusProfileData(resp);
+        return null;
+      }
+      // Blue Iris v6 can apply the change even when returning a non-success status;
+      // verify actual server state before reporting an error.
+      await refreshProfileStatus();
+      if ((lockMode == 0 && _activeProfileLock == 0) ||
+          (lockMode != 0 && _activeProfileIndex == profileIndex)) {
         return null;
       }
       final data = resp['data'];
