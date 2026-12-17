@@ -394,12 +394,13 @@ class BlueIrisClient {
     }
   }
 
-  /// Controls camera floodlight/IR (`mode`: `'on'`, `'off'`, `'auto'`) via Blue Iris PTZ light commands.
+  /// Controls camera IR / floodlight (`mode`: `'on'`, `'off'`, `'auto'`) via Blue Iris's
+  /// documented PTZ light codes (`35` = On, `34` = Off, `36` = Auto).
   Future<bool> setFlashlightMode(String cameraId, String mode) async {
     final btn = switch (mode) {
-      'on' => 19,
-      'off' => 20,
-      _ => 21,
+      'on' => 35,
+      'off' => 34,
+      _ => 36,
     };
     return sendPtzCommand(cameraId, btn, upDown: 0);
   }
