@@ -357,7 +357,8 @@ class BlueIrisClient {
 
   /// Hardware PTZ command (`cmd: "ptz"`).
   /// Button: 0=Left, 1=Right, 2=Up, 3=Down, 4=Home, 5=ZoomIn, 6=ZoomOut,
-  /// 7=UpLeft, 8=UpRight, 9=DownLeft, 10=DownRight, 11=FocusNear, 12=FocusFar, 101..120=Preset 1..20.
+  /// 7=UpLeft, 8=UpRight, 9=DownLeft, 10=DownRight, 11=FocusNear, 12=FocusFar,
+  /// 19=Light/IR On, 20=Light/IR Off, 21=Light/IR Auto, 101..120=Preset 1..20.
   /// upDown: 0=step/preset, 1=press-and-hold start, 2=release stop.
   Future<bool> sendPtzCommand(String cameraId, int button, {int upDown = 0}) async {
     final cur = _session;
@@ -374,6 +375,116 @@ class BlueIrisClient {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Toggles manual/force recording on a camera (`cmd: "camconfig", manrec: true/false`).
+  Future<bool> setForceRecord(String cameraId, {required bool enable}) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return false;
+    try {
+      final resp = await _postJson({
+        'cmd': 'camconfig',
+        'session': cur,
+        'camera': cameraId,
+        'manrec': enable,
+      });
+      return resp['result'] == 'success';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Controls camera floodlight/IR (`mode`: `'on'`, `'off'`, `'auto'`) via Blue Iris PTZ light commands.
+  Future<bool> setFlashlightMode(String cameraId, String mode) async {
+    final btn = switch (mode) {
+      'on' => 19,
+      'off' => 20,
+      _ => 21,
+    };
+    return sendPtzCommand(cameraId, btn, upDown: 0);
+  }
+
+  /// Fetches recent alerts directly from Blue Iris `cmd: "alertlist"` (including any offline/signal alerts
+  /// that Blue Iris itself logs in `alertlist`).
+  Future<List<AlertFeedItem>> getAlertFeed({String cameraId = 'index', int lookbackHours = 48}) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return const [];
+    try {
+      final cutoffSec = (DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000) - (lookbackHours * 3600);
+      final resp = await _postJson({
+        'cmd': 'alertlist',
+        'session': cur,
+        'camera': cameraId,
+        'startdate': cutoffSec,
+      });
+      final data = resp['data'];
+      if (data is! List) return const [];
+
+      final items = <AlertFeedItem>[];
+      for (final item in data) {
+        if (item is! Map<String, dynamic>) continue;
+        final camId = (item['camera'] as String?)?.trim() ?? '';
+        if (camId.isEmpty) continue;
+        final dateSec = (item['date'] as num?)?.toInt() ?? 0;
+        if (dateSec <= 0) continue;
+
+        final path = (item['path'] as String?)?.trim() ?? '';
+        final memo = (item['memo'] as String?)?.trim() ?? '';
+        final plate = (item['plate'] as String?)?.trim();
+        final ai = AiMemoParser.parse(
+          memo,
+          plate: plate,
+          timestampUtc: DateTime.fromMillisecondsSinceEpoch(dateSec * 1000, isUtc: true),
+        );
+
+        String title;
+        TimelineEventKind kind;
+        if (ai != null) {
+          title = ai.label;
+          kind = TimelineEvent.kindFromAlert(ai);
+        } else if (memo.isNotEmpty) {
+          title = memo;
+          final lower = memo.toLowerCase();
+          if (lower.contains('signal') || lower.contains('offline') || lower.contains('lost') || lower.contains('disconnect')) {
+            kind = TimelineEventKind.alert;
+          } else {
+            kind = TimelineEventKind.motion;
+          }
+        } else {
+          title = 'Motion';
+          kind = TimelineEventKind.motion;
+        }
+
+        items.add(AlertFeedItem(
+          cameraId: camId,
+          utcMs: dateSec * 1000,
+          path: path,
+          title: title,
+          memo: memo,
+          kind: kind,
+        ));
+      }
+      items.sort((a, b) => b.utcMs.compareTo(a.utcMs));
+      return items;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Thumbnail URL for an item from `cmd: "alertlist"`.
+  String buildAlertThumbUrl(AlertFeedItem alert) {
+    final s = _session ?? '';
+    if (alert.path.isNotEmpty) {
+      return '$_baseUrl/thumbs/${Uri.encodeComponent(alert.path)}?session=$s';
+    }
+    return '$_baseUrl/image/${Uri.encodeComponent(alert.cameraId)}?session=$s&w=320&q=65';
+  }
+
+  /// Full-resolution JPEG snapshot URL for saving to device Photos.
+  String buildFullSnapshotUrl(CameraInfo camera) {
+    final id = Uri.encodeComponent(camera.id);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    return '$_baseUrl/image/$id?session=${_session ?? ''}&q=95&t=$ts';
   }
 
   /// Builds aspect-preserving Blue Iris `/video/{cam}/2.0` binary H.264/HEVC stream URL.

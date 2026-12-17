@@ -35,6 +35,8 @@
 	<string>Unlock Signal Direct Camera Viewer with Face ID.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Signal Direct uses your microphone for two-way push-to-talk audio with compatible Blue Iris cameras.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Signal Direct saves camera snapshots directly to your Photos library.</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

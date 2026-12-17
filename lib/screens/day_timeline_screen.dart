@@ -19,12 +19,14 @@ class DayTimelineScreen extends StatefulWidget {
   final BlueIrisClient client;
   final CameraInfo camera;
   final bool isCellular;
+  final int? initialUtcMs;
 
   const DayTimelineScreen({
     super.key,
     required this.client,
     required this.camera,
     required this.isCellular,
+    this.initialUtcMs,
   });
 
   @override
@@ -85,7 +87,13 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _frameH = widget.camera.height > 0 ? widget.camera.height : 720;
     _eventSub = NativeStreamBridge.events.listen(_onNativeEvent);
     _loadCalendarDates();
-    _loadDay(_selectedDay);
+    if (widget.initialUtcMs != null) {
+      final dtLocal = DateTime.fromMillisecondsSinceEpoch(widget.initialUtcMs!, isUtc: true).toLocal();
+      _selectedDay = DateTime(dtLocal.year, dtLocal.month, dtLocal.day);
+      _loadDay(_selectedDay, overrideTargetUtcMs: widget.initialUtcMs);
+    } else {
+      _loadDay(_selectedDay);
+    }
   }
 
   @override
@@ -180,7 +188,7 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     }
   }
 
-  Future<void> _loadDay(DateTime localDay) async {
+  Future<void> _loadDay(DateTime localDay, {int? overrideTargetUtcMs}) async {
     final cleanDay = DateTime(localDay.year, localDay.month, localDay.day);
     setState(() {
       _selectedDay = cleanDay;
@@ -192,7 +200,9 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (!mounted) return;
 
     int initialTarget;
-    if (data.events.isNotEmpty) {
+    if (overrideTargetUtcMs != null) {
+      initialTarget = overrideTargetUtcMs.clamp(data.dayStartUtcMs, data.dayEndUtcMs);
+    } else if (data.events.isNotEmpty) {
       // Start directly on the latest real motion/AI event so we never land in empty pre-clip space ("No video")
       initialTarget = data.events.last.utcMs;
     } else if (data.segments.isNotEmpty) {

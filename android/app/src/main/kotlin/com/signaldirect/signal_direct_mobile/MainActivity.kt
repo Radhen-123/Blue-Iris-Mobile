@@ -14,6 +14,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         streamPlugin = BlueIrisStreamPlugin(
+            context = applicationContext,
             textureRegistry = flutterEngine.renderer,
             messenger = flutterEngine.dartExecutor.binaryMessenger,
             requestMicPermission = { cb -> ensureMicPermission(cb) }

@@ -82,3 +82,22 @@ class DayTimelineData {
   }
 }
 
+/// Single alert entry returned directly by Blue Iris `cmd: "alertlist"`.
+class AlertFeedItem {
+  final String cameraId;
+  final int utcMs;
+  final String path;
+  final String title;
+  final String memo;
+  final TimelineEventKind kind;
+
+  const AlertFeedItem({
+    required this.cameraId,
+    required this.utcMs,
+    required this.path,
+    required this.title,
+    required this.memo,
+    required this.kind,
+  });
+}
+

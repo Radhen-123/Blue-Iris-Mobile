@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -54,6 +56,11 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   bool _pausedPoolForTimeline = false;
   int _soloStreamEpoch = 0;
 
+  bool _savingSnapshot = false;
+  bool _forceRecording = false;
+  String _flashlightMode = 'auto'; // 'auto' | 'on' | 'off'
+  Timer? _flashlightRevertTimer;
+
   Timer? _hudTimer;
   int? _activePtzButton;
 
@@ -97,6 +104,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   @override
   void dispose() {
     _stopActivePtz();
+    _flashlightRevertTimer?.cancel();
     NativeStreamBridge.stopTalkback();
     NativeStreamBridge.stopAudioListen();
     _hudTimer?.cancel();
@@ -272,6 +280,183 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     }
   }
 
+  void _showToast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg, style: const TextStyle(fontSize: 12.5)),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  Future<void> _saveSnapshot() async {
+    if (_savingSnapshot) return;
+    HapticFeedback.selectionClick();
+    setState(() => _savingSnapshot = true);
+    try {
+      final url = widget.client.buildFullSnapshotUrl(_currentCamera);
+      final http = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..badCertificateCallback = (_, __, ___) => true;
+      try {
+        final req = await http.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 6));
+        req.headers.set(HttpHeaders.userAgentHeader, BlueIrisClient.browserUserAgent);
+        final resp = await req.close().timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) {
+          _showToast('Could not capture snapshot.');
+          return;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in resp.timeout(const Duration(seconds: 8))) {
+          builder.add(chunk);
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.length < 100) {
+          _showToast('Snapshot was empty.');
+          return;
+        }
+        final safeName = _currentCamera.name.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+        final fileName = '${safeName}_${DateTime.now().millisecondsSinceEpoch}.jpg';
+        final saved = await NativeStreamBridge.saveImageToGallery(bytes: bytes, fileName: fileName);
+        _showToast(saved ? 'Snapshot saved to Photos' : 'Could not save snapshot to Photos');
+      } finally {
+        http.close(force: true);
+      }
+    } catch (_) {
+      _showToast('Failed to save snapshot.');
+    } finally {
+      if (mounted) setState(() => _savingSnapshot = false);
+    }
+  }
+
+  Future<void> _toggleForceRecord() async {
+    HapticFeedback.selectionClick();
+    final target = !_forceRecording;
+    final ok = await widget.client.setForceRecord(_currentCamera.id, enable: target);
+    if (!mounted) return;
+    if (ok) {
+      setState(() => _forceRecording = target);
+      _showToast(target ? 'Manual recording started' : 'Manual recording stopped');
+    } else {
+      _showToast('Blue Iris rejected force recording (check user permissions).');
+    }
+  }
+
+  Future<void> _selectFlashlightMode(String mode) async {
+    HapticFeedback.selectionClick();
+    _flashlightRevertTimer?.cancel();
+    final camId = _currentCamera.id;
+    setState(() => _flashlightMode = mode);
+    await widget.client.setFlashlightMode(camId, mode);
+
+    if (mode == 'on' || mode == 'off') {
+      _showToast('Flashlight ${mode.toUpperCase()} — returning to Auto in 10s');
+      _flashlightRevertTimer = Timer(const Duration(seconds: 10), () async {
+        await widget.client.setFlashlightMode(camId, 'auto');
+        if (mounted && _currentCamera.id == camId) {
+          setState(() => _flashlightMode = 'auto');
+        }
+      });
+    } else {
+      _showToast('Flashlight set to Auto');
+    }
+  }
+
+  void _showFlashlightPicker() {
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
+    if (isIos) {
+      showCupertinoModalPopup<void>(
+        context: context,
+        builder: (ctx) => CupertinoActionSheet(
+          title: const Text('Camera Flashlight'),
+          message: const Text('On / Off automatically reverts to Auto after 10 seconds.'),
+          actions: [
+            for (final opt in const [('on', 'On (10s)'), ('off', 'Off (10s)'), ('auto', 'Auto')])
+              CupertinoActionSheetAction(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  _selectFlashlightMode(opt.$1);
+                },
+                child: Text(
+                  _flashlightMode == opt.$1 ? '✓ ${opt.$2}' : opt.$2,
+                  style: TextStyle(
+                    color: _flashlightMode == opt.$1 ? const Color(0xFFEF4444) : null,
+                    fontWeight: _flashlightMode == opt.$1 ? FontWeight.w700 : FontWeight.w400,
+                  ),
+                ),
+              ),
+          ],
+          cancelButton: CupertinoActionSheetAction(
+            isDefaultAction: true,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141821),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Camera Flashlight',
+                style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 2),
+              const Text(
+                'On or Off automatically switches back to Auto after 10 seconds.',
+                style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
+              ),
+              const SizedBox(height: 8),
+              for (final opt in const [
+                ('on', 'On', Icons.flashlight_on_rounded),
+                ('off', 'Off', Icons.flashlight_off_rounded),
+                ('auto', 'Auto', Icons.auto_mode_rounded),
+              ])
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    opt.$3,
+                    color: _flashlightMode == opt.$1 ? const Color(0xFFF59E0B) : Colors.white70,
+                    size: 20,
+                  ),
+                  title: Text(
+                    opt.$2,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: _flashlightMode == opt.$1 ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                  trailing: _flashlightMode == opt.$1
+                      ? const Icon(Icons.check_rounded, color: Color(0xFFF59E0B), size: 18)
+                      : null,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _selectFlashlightMode(opt.$1);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cam = _currentCamera;
@@ -297,11 +482,14 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
               itemCount: widget.cameras.length,
               onPageChanged: (idx) async {
                 _stopActivePtz();
+                _flashlightRevertTimer?.cancel();
                 await _stopTalkback();
                 _zoomController.value = Matrix4.identity();
                 setState(() {
                   _currentIndex = idx;
                   _selectedQuality = VideoQuality.auto;
+                  _forceRecording = false;
+                  _flashlightMode = 'auto';
                   if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
                 });
                 _trimPoolToActiveWindow(idx);
@@ -437,6 +625,135 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                               .toList(),
                           child: _hudChip('${_selectedQuality.label} ▾'),
                         ),
+                      const SizedBox(width: 6),
+                      PopupMenuButton<String>(
+                        tooltip: 'Camera actions',
+                        color: const Color(0xFF141821),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: const BorderSide(color: Color(0xFF2B3242)),
+                        ),
+                        onSelected: (action) {
+                          switch (action) {
+                            case 'snapshot':
+                              _saveSnapshot();
+                            case 'ptz':
+                              setState(() {
+                                _ptzOpen = !_ptzOpen;
+                                if (!_ptzOpen) _stopActivePtz();
+                              });
+                              if (!_ptzOpen) _scheduleHudHide();
+                            case 'record':
+                              _toggleForceRecord();
+                            case 'flashlight':
+                              _showFlashlightPicker();
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem<String>(
+                            value: 'snapshot',
+                            height: 40,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  defaultTargetPlatform == TargetPlatform.iOS
+                                      ? CupertinoIcons.camera
+                                      : Icons.camera_alt_outlined,
+                                  color: Colors.white,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(
+                                  _savingSnapshot ? 'Saving Snapshot…' : 'Save Snapshot',
+                                  style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (cam.isPtzSupported)
+                            PopupMenuItem<String>(
+                              value: 'ptz',
+                              height: 40,
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.control_camera_rounded,
+                                    color: _ptzOpen ? const Color(0xFF38BDF8) : Colors.white,
+                                    size: 18,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    _ptzOpen ? 'Hide PTZ Controls' : 'PTZ Controls',
+                                    style: TextStyle(
+                                      color: _ptzOpen ? const Color(0xFF38BDF8) : Colors.white,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          PopupMenuItem<String>(
+                            value: 'record',
+                            height: 40,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.fiber_manual_record_rounded,
+                                  color: _forceRecording ? const Color(0xFFEF4444) : Colors.white,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(
+                                  _forceRecording ? 'Stop Force Record' : 'Force Record',
+                                  style: TextStyle(
+                                    color: _forceRecording ? const Color(0xFFEF4444) : Colors.white,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem<String>(
+                            value: 'flashlight',
+                            height: 40,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _flashlightMode == 'off'
+                                      ? Icons.flashlight_off_rounded
+                                      : Icons.flashlight_on_rounded,
+                                  color: _flashlightMode == 'on' ? const Color(0xFFF59E0B) : Colors.white,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    'Flashlight (${_flashlightMode[0].toUpperCase()}${_flashlightMode.substring(1)})',
+                                    style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                                  ),
+                                ),
+                                const Icon(Icons.chevron_right_rounded, color: Color(0xFF9CA3AF), size: 18),
+                              ],
+                            ),
+                          ),
+                        ],
+                        child: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: const Color(0xCC161A24),
+                            border: Border.all(color: const Color(0xFF333A4A)),
+                          ),
+                          child: Icon(
+                            defaultTargetPlatform == TargetPlatform.iOS
+                                ? CupertinoIcons.ellipsis
+                                : Icons.more_horiz_rounded,
+                            color: Colors.white,
+                            size: 18,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -596,22 +913,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                           tooltip: 'Day Timeline Playback',
                           onTap: _openDayTimeline,
                         ),
-                        if (cam.isPtzSupported) ...[
-                          const SizedBox(width: 10),
-                          _circleDockIcon(
-                            icon: Icons.control_camera_rounded,
-                            active: _ptzOpen,
-                            activeColor: const Color(0xFF38BDF8),
-                            tooltip: 'PTZ Controls',
-                            onTap: () {
-                              setState(() {
-                                _ptzOpen = !_ptzOpen;
-                                if (!_ptzOpen) _stopActivePtz();
-                              });
-                              if (!_ptzOpen) _scheduleHudHide();
-                            },
-                          ),
-                        ],
                       ],
                     ),
                   ),
@@ -684,19 +985,32 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
   Widget _buildPtzPad() {
     return Container(
-      width: 176,
-      padding: const EdgeInsets.all(10),
+      width: 204,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
       decoration: BoxDecoration(
-        color: const Color(0xE610131C),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0x6638BDF8)),
+        color: const Color(0xEB0E121B),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: const Color(0x5538BDF8), width: 1),
+        boxShadow: const [
+          BoxShadow(color: Color(0x88000000), blurRadius: 18, offset: Offset(0, 6)),
+        ],
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Row(
             children: [
-              const Text('PTZ CONTROL', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 10.5, fontWeight: FontWeight.w700)),
+              const Icon(Icons.control_camera_rounded, color: Color(0xFF38BDF8), size: 14),
+              const SizedBox(width: 5),
+              const Text(
+                'PTZ',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.5,
+                ),
+              ),
               const Spacer(),
               GestureDetector(
                 onTap: () {
@@ -704,81 +1018,158 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                   setState(() => _ptzOpen = false);
                   _scheduleHudHide();
                 },
-                child: const Icon(Icons.close, color: Color(0xFF9CA3AF), size: 18),
+                child: Container(
+                  width: 24,
+                  height: 24,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Color(0xFF1E2433),
+                  ),
+                  child: const Icon(Icons.close_rounded, color: Color(0xFFD1D5DB), size: 15),
+                ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          GridView.count(
-            crossAxisCount: 3,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            mainAxisSpacing: 4,
-            crossAxisSpacing: 4,
-            children: [
-              _ptzHoldBtn('↖', 7),
-              _ptzHoldBtn('▲', 2),
-              _ptzHoldBtn('↗', 8),
-              _ptzHoldBtn('◀', 0),
-              _ptzStepBtn('⌂', 4),
-              _ptzHoldBtn('▶', 1),
-              _ptzHoldBtn('↙', 9),
-              _ptzHoldBtn('▼', 3),
-              _ptzHoldBtn('↘', 10),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              Expanded(child: _ptzHoldBtn('Zoom −', 6, height: 32)),
-              const SizedBox(width: 4),
-              Expanded(child: _ptzHoldBtn('Zoom +', 5, height: 32)),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              for (int p = 1; p <= 6; p++) ...[
-                Expanded(child: _ptzStepBtn('$p', 100 + p, height: 28)),
-                if (p < 6) const SizedBox(width: 3),
+          const SizedBox(height: 10),
+          // Modern circular joystick D-pad ring
+          Container(
+            width: 136,
+            height: 136,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: const Color(0xFF171C28),
+              border: Border.all(color: const Color(0xFF2D3548), width: 1.2),
+            ),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Positioned(top: 6, child: _ptzDirIcon(Icons.keyboard_arrow_up_rounded, 2)),
+                Positioned(bottom: 6, child: _ptzDirIcon(Icons.keyboard_arrow_down_rounded, 3)),
+                Positioned(left: 6, child: _ptzDirIcon(Icons.keyboard_arrow_left_rounded, 0)),
+                Positioned(right: 6, child: _ptzDirIcon(Icons.keyboard_arrow_right_rounded, 1)),
+                // Center Home button
+                GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    widget.client.sendPtzCommand(_currentCamera.id, 4, upDown: 0);
+                  },
+                  child: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: const Color(0xFF232B3D),
+                      border: Border.all(color: const Color(0x6638BDF8)),
+                    ),
+                    child: const Icon(Icons.home_rounded, color: Color(0xFF38BDF8), size: 20),
+                  ),
+                ),
               ],
-            ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          // Sleek optical Zoom pill
+          Container(
+            height: 34,
+            decoration: BoxDecoration(
+              color: const Color(0xFF171C28),
+              borderRadius: BorderRadius.circular(17),
+              border: Border.all(color: const Color(0xFF2D3548)),
+            ),
+            child: Row(
+              children: [
+                Expanded(child: _ptzZoomHold(Icons.remove_rounded, 'Zoom', 6)),
+                Container(width: 1, height: 18, color: const Color(0xFF2D3548)),
+                Expanded(child: _ptzZoomHold(Icons.add_rounded, 'Zoom', 5)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          // Scrollable Presets 1-8
+          SizedBox(
+            height: 28,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: 8,
+              separatorBuilder: (_, __) => const SizedBox(width: 4),
+              itemBuilder: (_, i) {
+                final preset = i + 1;
+                return GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    widget.client.sendPtzCommand(_currentCamera.id, 100 + preset, upDown: 0);
+                    _showToast('PTZ Preset $preset');
+                  },
+                  child: Container(
+                    width: 28,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1B2130),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFF333C52)),
+                    ),
+                    child: Text(
+                      '$preset',
+                      style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                );
+              },
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _ptzHoldBtn(String label, int code, {double height = 42}) {
-    return GestureDetector(
-      onTapDown: (_) => _startPtzHold(code),
-      onTapUp: (_) => _stopActivePtz(),
-      onTapCancel: _stopActivePtz,
+  Widget _ptzDirIcon(IconData icon, int code) {
+    final active = _activePtzButton == code;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        HapticFeedback.selectionClick();
+        setState(() => _startPtzHold(code));
+      },
+      onPointerUp: (_) => setState(_stopActivePtz),
+      onPointerCancel: (_) => setState(_stopActivePtz),
       child: Container(
-        height: height,
-        alignment: Alignment.center,
+        width: 38,
+        height: 38,
         decoration: BoxDecoration(
-          color: const Color(0xFF1D2230),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: const Color(0xFF333B4E)),
+          shape: BoxShape.circle,
+          color: active ? const Color(0x4438BDF8) : Colors.transparent,
         ),
-        child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+        child: Icon(icon, color: active ? const Color(0xFF38BDF8) : Colors.white, size: 28),
       ),
     );
   }
 
-  Widget _ptzStepBtn(String label, int code, {double height = 42}) {
-    return GestureDetector(
-      onTap: () => widget.client.sendPtzCommand(_currentCamera.id, code, upDown: 0),
-      child: Container(
-        height: height,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: const Color(0xFF1D2230),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: const Color(0xFF333B4E)),
+  Widget _ptzZoomHold(IconData icon, String label, int code) {
+    final active = _activePtzButton == code;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        HapticFeedback.selectionClick();
+        setState(() => _startPtzHold(code));
+      },
+      onPointerUp: (_) => setState(_stopActivePtz),
+      onPointerCancel: (_) => setState(_stopActivePtz),
+      child: Center(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: active ? const Color(0xFF38BDF8) : Colors.white, size: 17),
+            const SizedBox(width: 3),
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? const Color(0xFF38BDF8) : const Color(0xFFD1D5DB),
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
         ),
-        child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
       ),
     );
   }

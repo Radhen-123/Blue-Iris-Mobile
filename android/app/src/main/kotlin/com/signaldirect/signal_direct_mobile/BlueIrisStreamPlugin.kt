@@ -1,5 +1,7 @@
 package com.signaldirect.signal_direct_mobile
 
+import android.content.ContentValues
+import android.content.Context
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
@@ -12,8 +14,10 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.Surface
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
@@ -44,6 +48,7 @@ import javax.net.ssl.X509TrustManager
  * with 0 JNI pixel copies and automatic `/image/` compositor fallback for virtual cameras.
  */
 class BlueIrisStreamPlugin(
+    private val context: Context,
     private val textureRegistry: TextureRegistry,
     messenger: BinaryMessenger,
     private val requestMicPermission: ((Boolean) -> Unit) -> Unit
@@ -148,6 +153,16 @@ class BlueIrisStreamPlugin(
                 talkbackStreamer.stop()
                 result.success(null)
             }
+            "saveImageToGallery" -> {
+                val bytes = call.argument<ByteArray>("bytes")
+                val fileName = call.argument<String>("fileName") ?: "snapshot_${System.currentTimeMillis()}.jpg"
+                if (bytes == null || bytes.isEmpty()) {
+                    result.success(false)
+                } else {
+                    val saved = saveJpegToGallery(bytes, fileName)
+                    result.success(saved)
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -163,6 +178,33 @@ class BlueIrisStreamPlugin(
     private fun emitEvent(map: Map<String, Any>) {
         mainHandler.post {
             eventSink?.success(map)
+        }
+    }
+
+    private fun saveJpegToGallery(bytes: ByteArray, fileName: String): Boolean {
+        return try {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Signal Direct")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 

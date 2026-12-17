@@ -159,6 +159,15 @@ final class BlueIrisStreamPlugin: NSObject, FlutterStreamHandler {
             talkbackStreamer.stop()
             result(nil)
 
+        case "saveImageToGallery":
+            if let typed = args?["bytes"] as? FlutterStandardTypedData,
+               let image = UIImage(data: typed.data) {
+                UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                result(true)
+            } else {
+                result(false)
+            }
+
         default:
             result(FlutterMethodNotImplemented)
         }

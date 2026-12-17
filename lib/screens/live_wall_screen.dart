@@ -7,11 +7,14 @@ import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/camera_info.dart';
 import '../models/site_profile.dart';
+import '../models/timeline_models.dart';
 import '../services/blue_iris_client.dart';
 import '../services/live_stream_pool.dart';
 import '../services/native_stream_bridge.dart';
 import '../services/site_store.dart';
+import '../widgets/alerts_tab_view.dart';
 import '../widgets/live_camera_tile.dart';
+import 'day_timeline_screen.dart';
 import 'site_form_screen.dart';
 import 'solo_camera_screen.dart';
 
@@ -54,6 +57,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   bool _biometricLockEnabled = false;
   bool _switchingProfile = false;
   bool _supports2xGrid = false;
+  int _activeTab = 0; // 0 = Live, 1 = Alerts, 2 = Settings
   int _streamEpoch = 0;
   int _connectGeneration = 0;
 
@@ -276,6 +280,25 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           _streamEpoch++;
         }
       });
+    }
+  }
+
+  Future<void> _openAlertTimeline(AlertFeedItem alert, CameraInfo camera) async {
+    HapticFeedback.selectionClick();
+    await LiveStreamPool.instance.disposeAll();
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DayTimelineScreen(
+          client: _client,
+          camera: camera,
+          isCellular: _isCellular,
+          initialUtcMs: alert.utcMs,
+        ),
+      ),
+    );
+    if (mounted) {
+      setState(() => _streamEpoch++);
     }
   }
 
@@ -614,6 +637,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           appBar: isLandscape
               ? null
               : AppBar(
+                  toolbarHeight: 46,
                   backgroundColor: theme.appBarTheme.backgroundColor,
                   elevation: 0,
                   bottom: PreferredSize(
@@ -623,48 +647,36 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                       color: isDark ? const Color(0xFF1F2430) : const Color(0xFFE5E7EB),
                     ),
                   ),
-                  titleSpacing: 12,
+                  titleSpacing: 10,
                   title: GestureDetector(
                     onTap: _showSiteSheet,
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(5),
-                          child: Image.asset('assets/icon-1024.png', width: 24, height: 24),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _activeSite.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: onSurface, fontSize: 13.5, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            Icon(
+                              isIos ? CupertinoIcons.chevron_down : Icons.keyboard_arrow_down,
+                              color: onSurfaceVariant,
+                              size: isIos ? 13 : 16,
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 9),
-                        Flexible(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      _activeSite.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(color: onSurface, fontSize: 14.5, fontWeight: FontWeight.w700),
-                                    ),
-                                  ),
-                                  Icon(
-                                    isIos ? CupertinoIcons.chevron_down : Icons.keyboard_arrow_down,
-                                    color: onSurfaceVariant,
-                                    size: isIos ? 14 : 18,
-                                  ),
-                                ],
-                              ),
-                              Text(
-                                _connecting
-                                    ? 'Connecting…'
-                                    : '${visible.length} live${_client.usingLanEndpoint ? ' • LAN' : _isCellular ? ' • 5G/LTE' : ''}',
-                                style: TextStyle(color: onSurfaceVariant, fontSize: 10.5),
-                              ),
-                            ],
-                          ),
+                        Text(
+                          _connecting
+                              ? 'Connecting…'
+                              : '${visible.length} live${_client.usingLanEndpoint ? ' • LAN' : _isCellular ? ' • 5G/LTE' : ''}',
+                          style: TextStyle(color: onSurfaceVariant, fontSize: 9.5),
                         ),
                       ],
                     ),
@@ -678,10 +690,10 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                           child: GestureDetector(
                             onTap: _client.canChangeProfile ? _showProfilePicker : null,
                             child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                               decoration: BoxDecoration(
                                 color: isDark ? const Color(0xFF171B24) : const Color(0xFFF1F5F9),
-                                borderRadius: BorderRadius.circular(16),
+                                borderRadius: BorderRadius.circular(14),
                                 border: Border.all(
                                   color: isDark ? const Color(0xFF2B3242) : const Color(0xFFCBD5E1),
                                 ),
@@ -691,16 +703,16 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                 children: [
                                   if (_switchingProfile)
                                     SizedBox(
-                                      width: 10,
-                                      height: 10,
+                                      width: 9,
+                                      height: 9,
                                       child: isIos
-                                          ? const CupertinoActivityIndicator(radius: 5)
-                                          : const CircularProgressIndicator(strokeWidth: 1.6, color: Color(0xFF10B981)),
+                                          ? const CupertinoActivityIndicator(radius: 4.5)
+                                          : const CircularProgressIndicator(strokeWidth: 1.5, color: Color(0xFF10B981)),
                                     )
                                   else
                                     Container(
-                                      width: 7,
-                                      height: 7,
+                                      width: 6.5,
+                                      height: 6.5,
                                       decoration: BoxDecoration(
                                         shape: BoxShape.circle,
                                         color: _client.activeProfileIndex == 0
@@ -708,26 +720,26 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                             : const Color(0xFF10B981),
                                       ),
                                     ),
-                                  const SizedBox(width: 5),
+                                  const SizedBox(width: 4),
                                   ConstrainedBox(
-                                    constraints: const BoxConstraints(maxWidth: 82),
+                                    constraints: const BoxConstraints(maxWidth: 78),
                                     child: Text(
                                       _client.activeProfileName,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
                                         color: onSurface,
-                                        fontSize: 11.5,
+                                        fontSize: 10.5,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ),
                                   if (_client.canChangeProfile) ...[
-                                    const SizedBox(width: 2),
+                                    const SizedBox(width: 1),
                                     Icon(
                                       isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
                                       color: onSurfaceVariant,
-                                      size: isIos ? 12 : 16,
+                                      size: isIos ? 11 : 15,
                                     ),
                                   ],
                                 ],
@@ -736,83 +748,87 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                           ),
                         ),
                       ),
-                    if (_supports2xGrid)
-                      PopupMenuButton<LiveViewMode>(
-                        tooltip: 'Change layout',
-                        onSelected: _setViewMode,
-                        color: isDark ? const Color(0xFF151922) : Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          side: BorderSide(
-                            color: isDark ? const Color(0xFF262D3D) : const Color(0xFFE5E7EB),
-                          ),
-                        ),
-                        icon: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _viewModeIcon(_viewMode, isIos),
-                              color: onSurface,
-                              size: isIos ? 19 : 21,
+                    if (_activeTab == 0)
+                      if (_supports2xGrid)
+                        PopupMenuButton<LiveViewMode>(
+                          tooltip: 'Change layout',
+                          onSelected: _setViewMode,
+                          color: isDark ? const Color(0xFF151922) : Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: BorderSide(
+                              color: isDark ? const Color(0xFF262D3D) : const Color(0xFFE5E7EB),
                             ),
-                            Icon(
-                              isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
-                              color: onSurfaceVariant,
-                              size: isIos ? 12 : 16,
+                          ),
+                          icon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _viewModeIcon(_viewMode, isIos),
+                                color: onSurface,
+                                size: isIos ? 18 : 20,
+                              ),
+                              Icon(
+                                isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
+                                color: onSurfaceVariant,
+                                size: isIos ? 11 : 15,
+                              ),
+                            ],
+                          ),
+                          itemBuilder: (ctx) => [
+                            _buildLayoutMenuItem(
+                              mode: LiveViewMode.feed,
+                              label: '1×N Feed',
+                              icon: _viewModeIcon(LiveViewMode.feed, isIos),
+                              onSurface: onSurface,
+                            ),
+                            _buildLayoutMenuItem(
+                              mode: LiveViewMode.list,
+                              label: 'List View',
+                              icon: _viewModeIcon(LiveViewMode.list, isIos),
+                              onSurface: onSurface,
+                            ),
+                            _buildLayoutMenuItem(
+                              mode: LiveViewMode.grid2x,
+                              label: '2×N Grid',
+                              icon: _viewModeIcon(LiveViewMode.grid2x, isIos),
+                              onSurface: onSurface,
                             ),
                           ],
-                        ),
-                        itemBuilder: (ctx) => [
-                          _buildLayoutMenuItem(
-                            mode: LiveViewMode.feed,
-                            label: '1×N Feed',
-                            icon: _viewModeIcon(LiveViewMode.feed, isIos),
-                            onSurface: onSurface,
+                        )
+                      else
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: Icon(
+                            _viewMode == LiveViewMode.feed
+                                ? (isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined)
+                                : (isIos ? CupertinoIcons.rectangle_stack : Icons.view_stream_rounded),
+                            color: onSurface,
+                            size: isIos ? 19 : 21,
                           ),
-                          _buildLayoutMenuItem(
-                            mode: LiveViewMode.list,
-                            label: 'List View',
-                            icon: _viewModeIcon(LiveViewMode.list, isIos),
-                            onSurface: onSurface,
+                          tooltip: _viewMode == LiveViewMode.feed ? 'Switch to List View' : 'Switch to 1×N Feed',
+                          onPressed: () => _setViewMode(
+                            _viewMode == LiveViewMode.feed ? LiveViewMode.list : LiveViewMode.feed,
                           ),
-                          _buildLayoutMenuItem(
-                            mode: LiveViewMode.grid2x,
-                            label: '2×N Grid',
-                            icon: _viewModeIcon(LiveViewMode.grid2x, isIos),
-                            onSurface: onSurface,
-                          ),
-                        ],
-                      )
-                    else
-                      IconButton(
-                        icon: Icon(
-                          _viewMode == LiveViewMode.feed
-                              ? (isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined)
-                              : (isIos ? CupertinoIcons.rectangle_stack : Icons.view_stream_rounded),
-                          color: onSurface,
-                          size: isIos ? 20 : 22,
                         ),
-                        tooltip: _viewMode == LiveViewMode.feed ? 'Switch to List View' : 'Switch to 1×N Feed',
-                        onPressed: () => _setViewMode(
-                          _viewMode == LiveViewMode.feed ? LiveViewMode.list : LiveViewMode.feed,
-                        ),
-                      ),
-                    IconButton(
-                      icon: Icon(
-                        isIos ? CupertinoIcons.refresh : Icons.refresh,
-                        color: onSurface,
-                        size: isIos ? 20 : 22,
-                      ),
-                      tooltip: 'Reconnect & refresh',
-                      onPressed: () => _connectActiveSite(clearExistingCameras: true),
-                    ),
                   ],
                 ),
           body: SafeArea(
             top: !isLandscape,
-            bottom: !isLandscape,
-            child: _buildBody(visible, isLandscape),
+            bottom: false,
+            child: (isLandscape || _activeTab == 0)
+                ? _buildBody(visible, isLandscape)
+                : _activeTab == 1
+                    ? AlertsTabView(
+                        client: _client,
+                        cameras: visible,
+                        onOpenAlert: _openAlertTimeline,
+                      )
+                    : _buildSettingsPlaceholder(theme, isDark, isIos),
           ),
+          bottomNavigationBar: isLandscape
+              ? null
+              : _buildCompactBottomBar(theme, isDark, isIos),
         );
       },
     );
@@ -917,8 +933,10 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       final ptzBg = isDark ? const Color(0xFF17253B) : const Color(0xFFE0F2FE);
       final ptzFg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
 
-      return ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      return _wrapPullToRefresh(
+        ListView.separated(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         itemCount: cameras.length,
         separatorBuilder: (_, __) => const SizedBox(height: 8),
         itemBuilder: (context, idx) {
@@ -1043,35 +1061,39 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
             ),
           );
         },
+        ),
       );
     }
 
     // Portrait 1×N Full-Width Feed (default on all phones: crisp 480p hardware decode, loads strictly on scroll)
     if (_viewMode == LiveViewMode.feed && !isLandscape) {
-      return ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-        itemCount: cameras.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 6),
-        itemBuilder: (context, idx) {
-          final cam = cameras[idx];
-          return AspectRatio(
-            aspectRatio: 16.0 / 9.8,
-            child: LiveCameraTile(
-              key: ValueKey('feed_${_activeSite.id}_${cam.id}'),
-              siteId: _activeSite.id,
-              client: _client,
-              camera: cam,
-              quality: VideoQuality.q480p,
-              isGrid: true,
-              isCellular: _isCellular,
-              isAppActive: _appActive,
-              streamEpoch: _streamEpoch,
-              suppressUrlUpdates: _inSolo,
-              onTap: () => _openSolo(cameras, idx),
-              onAuthExpired: _handleStreamAuthExpired,
-            ),
-          );
-        },
+      return _wrapPullToRefresh(
+        ListView.separated(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          itemCount: cameras.length,
+          separatorBuilder: (_, __) => const SizedBox(height: 6),
+          itemBuilder: (context, idx) {
+            final cam = cameras[idx];
+            return AspectRatio(
+              aspectRatio: 16.0 / 9.8,
+              child: LiveCameraTile(
+                key: ValueKey('feed_${_activeSite.id}_${cam.id}'),
+                siteId: _activeSite.id,
+                client: _client,
+                camera: cam,
+                quality: VideoQuality.q480p,
+                isGrid: true,
+                isCellular: _isCellular,
+                isAppActive: _appActive,
+                streamEpoch: _streamEpoch,
+                suppressUrlUpdates: _inSolo,
+                onTap: () => _openSolo(cameras, idx),
+                onAuthExpired: _handleStreamAuthExpired,
+              ),
+            );
+          },
+        ),
       );
     }
 
@@ -1080,7 +1102,8 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         ? (cameras.length <= 1 ? 1 : cameras.length <= 4 ? 2 : 3)
         : 2;
 
-    return GridView.builder(
+    final grid = GridView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: EdgeInsets.all(isLandscape ? 2 : 4),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: cols,
@@ -1106,6 +1129,133 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           onAuthExpired: _handleStreamAuthExpired,
         );
       },
+    );
+    return isLandscape ? grid : _wrapPullToRefresh(grid);
+  }
+
+  /// Deliberate pull-to-refresh from the very top edge (`displacement: 76`, `onEdge`)
+  /// so normal scrolling never triggers a reconnect by mistake.
+  Widget _wrapPullToRefresh(Widget child) {
+    return RefreshIndicator(
+      color: const Color(0xFFDC2626),
+      displacement: 76,
+      edgeOffset: 4,
+      triggerMode: RefreshIndicatorTriggerMode.onEdge,
+      onRefresh: () => _connectActiveSite(clearExistingCameras: true),
+      child: child,
+    );
+  }
+
+  Widget _buildCompactBottomBar(ThemeData theme, bool isDark, bool isIos) {
+    final bg = isDark ? const Color(0xFF0E1015) : Colors.white;
+    final border = isDark ? const Color(0xFF1F2430) : const Color(0xFFE5E7EB);
+    const activeColor = Color(0xFFDC2626);
+    final inactiveColor = theme.colorScheme.onSurfaceVariant;
+
+    Widget tabItem(int idx, String label, IconData icon, IconData activeIcon) {
+      final selected = _activeTab == idx;
+      final color = selected ? activeColor : inactiveColor;
+      return Expanded(
+        child: InkWell(
+          onTap: () {
+            if (_activeTab != idx) {
+              HapticFeedback.selectionClick();
+              setState(() => _activeTab = idx);
+            }
+          },
+          child: SizedBox(
+            height: 46,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(selected ? activeIcon : icon, color: color, size: 19),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 10,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border(top: BorderSide(color: border, width: 0.8)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Row(
+          children: [
+            tabItem(
+              0,
+              'Live',
+              isIos ? CupertinoIcons.videocam : Icons.videocam_outlined,
+              isIos ? CupertinoIcons.videocam_fill : Icons.videocam_rounded,
+            ),
+            tabItem(
+              1,
+              'Alerts',
+              isIos ? CupertinoIcons.bell : Icons.notifications_none_rounded,
+              isIos ? CupertinoIcons.bell_fill : Icons.notifications_rounded,
+            ),
+            tabItem(
+              2,
+              'Settings',
+              isIos ? CupertinoIcons.gear : Icons.settings_outlined,
+              isIos ? CupertinoIcons.gear_solid : Icons.settings_rounded,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSettingsPlaceholder(ThemeData theme, bool isDark, bool isIos) {
+    final onSurface = theme.colorScheme.onSurface;
+    final onSurfaceVariant = theme.colorScheme.onSurfaceVariant;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isIos ? CupertinoIcons.gear : Icons.settings_outlined,
+              color: onSurfaceVariant,
+              size: 40,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Settings',
+              style: TextStyle(color: onSurface, fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'App preferences and advanced options coming soon.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: onSurfaceVariant, fontSize: 12.5),
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: _showSiteSheet,
+              icon: const Icon(Icons.dns_outlined, size: 17),
+              label: const Text('Manage Blue Iris Sites'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: onSurface,
+                side: BorderSide(color: theme.colorScheme.outlineVariant),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

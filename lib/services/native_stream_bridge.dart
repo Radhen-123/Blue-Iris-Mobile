@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
 class NativeStreamHandle {
@@ -168,6 +169,22 @@ class NativeStreamBridge {
     try {
       await _methodChannel.invokeMethod('stopTalkback');
     } catch (_) {}
+  }
+
+  /// Saves JPEG snapshot bytes natively to the device's Photos / Gallery.
+  static Future<bool> saveImageToGallery({
+    required Uint8List bytes,
+    required String fileName,
+  }) async {
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>('saveImageToGallery', {
+        'bytes': bytes,
+        'fileName': fileName,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 }
 
