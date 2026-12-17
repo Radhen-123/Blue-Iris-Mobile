@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum LiveViewMode { grid, list }
+enum LiveViewMode { feed, list, grid2x }
 
 class SiteProfile {
   final String id;

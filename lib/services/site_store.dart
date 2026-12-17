@@ -58,12 +58,21 @@ class SiteStore {
   Future<LiveViewMode> loadViewMode() async {
     final prefs = await SharedPreferences.getInstance();
     final v = prefs.getString(_keyViewMode);
-    return v == 'list' ? LiveViewMode.list : LiveViewMode.grid;
+    return switch (v) {
+      'list' => LiveViewMode.list,
+      'grid2x' => LiveViewMode.grid2x,
+      _ => LiveViewMode.feed,
+    };
   }
 
   Future<void> saveViewMode(LiveViewMode mode) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_keyViewMode, mode == LiveViewMode.list ? 'list' : 'grid');
+    final raw = switch (mode) {
+      LiveViewMode.feed => 'feed',
+      LiveViewMode.list => 'list',
+      LiveViewMode.grid2x => 'grid2x',
+    };
+    await prefs.setString(_keyViewMode, raw);
   }
 
   Future<bool> loadBiometricLockEnabled() async {

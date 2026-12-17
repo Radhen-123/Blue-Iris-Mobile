@@ -9,6 +9,7 @@ import '../models/camera_info.dart';
 import '../models/site_profile.dart';
 import '../services/blue_iris_client.dart';
 import '../services/live_stream_pool.dart';
+import '../services/native_stream_bridge.dart';
 import '../services/site_store.dart';
 import '../widgets/live_camera_tile.dart';
 import 'site_form_screen.dart';
@@ -52,6 +53,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   bool _inSolo = false;
   bool _biometricLockEnabled = false;
   bool _switchingProfile = false;
+  bool _supports2xGrid = false;
   int _streamEpoch = 0;
   int _connectGeneration = 0;
 
@@ -69,6 +71,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     _viewMode = widget.initialViewMode;
 
     _initConnectivity();
+    _loadHardwareCapability();
     _loadBiometricSetting();
     _connectActiveSite();
 
@@ -126,6 +129,18 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     if (cellOnly != _isCellular && mounted) {
       setState(() => _isCellular = cellOnly);
     }
+  }
+
+  Future<void> _loadHardwareCapability() async {
+    final maxDecoders = await NativeStreamBridge.getMaxHardwareDecoders();
+    final capable = maxDecoders >= 10;
+    if (!mounted) return;
+    setState(() {
+      _supports2xGrid = capable;
+      if (!capable && _viewMode == LiveViewMode.grid2x) {
+        _viewMode = LiveViewMode.feed;
+      }
+    });
   }
 
   Future<void> _loadBiometricSetting() async {
@@ -220,10 +235,19 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     return _cameras.where((c) => !hidden.contains(c.id.toLowerCase())).toList();
   }
 
-  Future<void> _toggleViewMode() async {
-    final next = _viewMode == LiveViewMode.grid ? LiveViewMode.list : LiveViewMode.grid;
-    setState(() => _viewMode = next);
-    await widget.store.saveViewMode(next);
+  Future<void> _setViewMode(LiveViewMode mode) async {
+    if (mode == _viewMode) return;
+    HapticFeedback.selectionClick();
+    setState(() => _viewMode = mode);
+    await widget.store.saveViewMode(mode);
+  }
+
+  IconData _viewModeIcon(LiveViewMode mode, bool isIos) {
+    return switch (mode) {
+      LiveViewMode.feed => isIos ? CupertinoIcons.rectangle_stack : Icons.view_stream_rounded,
+      LiveViewMode.list => isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined,
+      LiveViewMode.grid2x => isIos ? CupertinoIcons.square_grid_2x2 : Icons.grid_view_rounded,
+    };
   }
 
   Future<void> _openSolo(List<CameraInfo> list, int index) async {
@@ -712,17 +736,67 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                           ),
                         ),
                       ),
-                    IconButton(
-                      icon: Icon(
-                        _viewMode == LiveViewMode.grid
-                            ? (isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined)
-                            : (isIos ? CupertinoIcons.square_grid_2x2 : Icons.grid_view_rounded),
-                        color: onSurface,
-                        size: isIos ? 20 : 22,
+                    if (_supports2xGrid)
+                      PopupMenuButton<LiveViewMode>(
+                        tooltip: 'Change layout',
+                        onSelected: _setViewMode,
+                        color: isDark ? const Color(0xFF151922) : Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(
+                            color: isDark ? const Color(0xFF262D3D) : const Color(0xFFE5E7EB),
+                          ),
+                        ),
+                        icon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _viewModeIcon(_viewMode, isIos),
+                              color: onSurface,
+                              size: isIos ? 19 : 21,
+                            ),
+                            Icon(
+                              isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
+                              color: onSurfaceVariant,
+                              size: isIos ? 12 : 16,
+                            ),
+                          ],
+                        ),
+                        itemBuilder: (ctx) => [
+                          _buildLayoutMenuItem(
+                            mode: LiveViewMode.feed,
+                            label: '1×N Feed',
+                            icon: _viewModeIcon(LiveViewMode.feed, isIos),
+                            onSurface: onSurface,
+                          ),
+                          _buildLayoutMenuItem(
+                            mode: LiveViewMode.list,
+                            label: 'List View',
+                            icon: _viewModeIcon(LiveViewMode.list, isIos),
+                            onSurface: onSurface,
+                          ),
+                          _buildLayoutMenuItem(
+                            mode: LiveViewMode.grid2x,
+                            label: '2×N Grid',
+                            icon: _viewModeIcon(LiveViewMode.grid2x, isIos),
+                            onSurface: onSurface,
+                          ),
+                        ],
+                      )
+                    else
+                      IconButton(
+                        icon: Icon(
+                          _viewMode == LiveViewMode.feed
+                              ? (isIos ? CupertinoIcons.list_bullet : Icons.view_agenda_outlined)
+                              : (isIos ? CupertinoIcons.rectangle_stack : Icons.view_stream_rounded),
+                          color: onSurface,
+                          size: isIos ? 20 : 22,
+                        ),
+                        tooltip: _viewMode == LiveViewMode.feed ? 'Switch to List View' : 'Switch to 1×N Feed',
+                        onPressed: () => _setViewMode(
+                          _viewMode == LiveViewMode.feed ? LiveViewMode.list : LiveViewMode.feed,
+                        ),
                       ),
-                      tooltip: _viewMode == LiveViewMode.grid ? 'Switch to List View' : 'Switch to Grid View',
-                      onPressed: _toggleViewMode,
-                    ),
                     IconButton(
                       icon: Icon(
                         isIos ? CupertinoIcons.refresh : Icons.refresh,
@@ -741,6 +815,37 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
           ),
         );
       },
+    );
+  }
+
+  PopupMenuItem<LiveViewMode> _buildLayoutMenuItem({
+    required LiveViewMode mode,
+    required String label,
+    required IconData icon,
+    required Color onSurface,
+  }) {
+    final selected = _viewMode == mode;
+    const accent = Color(0xFFDC2626);
+    return PopupMenuItem<LiveViewMode>(
+      value: mode,
+      height: 40,
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: selected ? accent : onSurface),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: selected ? accent : onSurface,
+                fontSize: 13.5,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+          ),
+          if (selected) Icon(Icons.check_rounded, size: 17, color: accent),
+        ],
+      ),
     );
   }
 
@@ -941,7 +1046,36 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
       );
     }
 
-    // Simple Uniform Grid View (2 columns in Portrait, 2-3 columns in Landscape; BoxFit.contain never crops video!)
+    // Portrait 1×N Full-Width Feed (default on all phones: crisp 480p hardware decode, loads strictly on scroll)
+    if (_viewMode == LiveViewMode.feed && !isLandscape) {
+      return ListView.separated(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        itemCount: cameras.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 6),
+        itemBuilder: (context, idx) {
+          final cam = cameras[idx];
+          return AspectRatio(
+            aspectRatio: 16.0 / 9.8,
+            child: LiveCameraTile(
+              key: ValueKey('feed_${_activeSite.id}_${cam.id}'),
+              siteId: _activeSite.id,
+              client: _client,
+              camera: cam,
+              quality: VideoQuality.q480p,
+              isGrid: true,
+              isCellular: _isCellular,
+              isAppActive: _appActive,
+              streamEpoch: _streamEpoch,
+              suppressUrlUpdates: _inSolo,
+              onTap: () => _openSolo(cameras, idx),
+              onAuthExpired: _handleStreamAuthExpired,
+            ),
+          );
+        },
+      );
+    }
+
+    // 2×N Grid View (capable flagship phones in Portrait, and 2-3 columns in Landscape; BoxFit.contain never crops video!)
     final cols = isLandscape
         ? (cameras.length <= 1 ? 1 : cameras.length <= 4 ? 2 : 3)
         : 2;

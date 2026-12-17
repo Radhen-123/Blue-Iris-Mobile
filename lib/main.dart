@@ -109,7 +109,7 @@ class _BootstrapGateState extends State<_BootstrapGate> {
   bool _biometricLocked = false;
   List<SiteProfile> _sites = const [];
   SiteProfile? _activeSite;
-  LiveViewMode _viewMode = LiveViewMode.grid;
+  LiveViewMode _viewMode = LiveViewMode.feed;
 
   @override
   void initState() {
