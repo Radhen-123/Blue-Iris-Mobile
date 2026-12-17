@@ -243,6 +243,10 @@ class _AlertsTabViewState extends State<AlertsTabView> {
                                     CameraInfo(
                                       id: alert.cameraId,
                                       name: alert.cameraId,
+                                      isOnline: true,
+                                      isNoSignal: false,
+                                      isRecording: false,
+                                      isPtzSupported: false,
                                       width: 1280,
                                       height: 720,
                                     );
@@ -357,3 +361,4 @@ class _AlertsTabViewState extends State<AlertsTabView> {
     );
   }
 }
+
