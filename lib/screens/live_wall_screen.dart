@@ -346,7 +346,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
   }
 
   void _showProfilePicker() {
-    if (!_client.isAuthenticated || _connecting) return;
+    if (!_client.isAuthenticated || _connecting || !_client.canChangeProfile) return;
     final choices = _buildProfileChoices();
     final activeIdx = _client.activeProfileIndex;
     final activeLock = _client.activeProfileLock;
@@ -405,17 +405,20 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
 
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: sheetBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
       ),
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.82),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
               Row(
                 children: [
                   Text('Blue Iris Profile', style: TextStyle(color: primaryText, fontSize: 16, fontWeight: FontWeight.w700)),
@@ -456,12 +459,13 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                 leading: const Icon(Icons.schedule_rounded, color: Color(0xFF0284C7), size: 20),
                 title: const Text('Resume Auto Schedule', style: TextStyle(color: Color(0xFF0284C7), fontWeight: FontWeight.w600)),
                 trailing: activeLock == 0 ? const Icon(Icons.check, color: Color(0xFF0284C7), size: 18) : null,
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  _applyProfileChange(activeIdx >= 0 ? activeIdx : 1, lockMode: 0);
-                },
-              ),
-            ],
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _applyProfileChange(activeIdx >= 0 ? activeIdx : 1, lockMode: 0);
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -478,18 +482,21 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
 
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: sheetBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
       ),
       builder: (ctx) {
         return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.82),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
                 Row(
                   children: [
                     Text(
@@ -550,13 +557,14 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                   title: Text('Require Face ID / Fingerprint', style: TextStyle(color: primaryText, fontSize: 13.5)),
                   activeColor: const Color(0xFFDC2626),
                   value: _biometricLockEnabled,
-                  onChanged: (v) async {
-                    setState(() => _biometricLockEnabled = v);
-                    await widget.store.saveBiometricLockEnabled(v);
-                    if (ctx.mounted) Navigator.of(ctx).pop();
-                  },
-                ),
-              ],
+                    onChanged: (v) async {
+                      setState(() => _biometricLockEnabled = v);
+                      await widget.store.saveBiometricLockEnabled(v);
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
         );
@@ -638,13 +646,13 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                     ),
                   ),
                   actions: [
-                    // Blue Iris Profile Switcher pill at top
+                    // Blue Iris Profile pill at top (shows dropdown chevron ONLY when user has permission to change profiles)
                     if (_client.isAuthenticated && _client.activeProfileIndex >= 0)
                       Padding(
                         padding: const EdgeInsets.only(right: 4),
                         child: Center(
                           child: GestureDetector(
-                            onTap: _showProfilePicker,
+                            onTap: _client.canChangeProfile ? _showProfilePicker : null,
                             child: Container(
                               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                               decoration: BoxDecoration(
@@ -690,12 +698,14 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 2),
-                                  Icon(
-                                    isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
-                                    color: onSurfaceVariant,
-                                    size: isIos ? 12 : 16,
-                                  ),
+                                  if (_client.canChangeProfile) ...[
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      isIos ? CupertinoIcons.chevron_down : Icons.arrow_drop_down,
+                                      color: onSurfaceVariant,
+                                      size: isIos ? 12 : 16,
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),

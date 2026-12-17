@@ -157,18 +157,8 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
   Future<void> _toggleAudioListen() async {
     HapticFeedback.selectionClick();
-    if (_audioListening) {
-      setState(() => _audioListening = false);
-      await NativeStreamBridge.stopAudioListen();
-    } else {
-      final url = widget.client.buildAudioListenUrl(_currentCamera);
-      setState(() => _audioListening = true);
-      final ok = await NativeStreamBridge.startAudioListen(
-        url: url,
-        userAgent: BlueIrisClient.browserUserAgent,
-      );
-      if (!ok && mounted) setState(() => _audioListening = false);
-    }
+    // Toggle embedded audio=1 directly on the live /video/{cam}/2.0 stream (lip-synced, works on AAC & PCM!)
+    setState(() => _audioListening = !_audioListening);
     _scheduleHudHide();
   }
 
@@ -180,7 +170,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
     _resumeAudioAfterTalk = _audioListening;
     if (_audioListening) {
-      await NativeStreamBridge.stopAudioListen();
+      setState(() => _audioListening = false);
     }
 
     if (!_talkPointerDown || !mounted) {
@@ -196,8 +186,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     );
 
     if (!mounted) return;
-    // If the user released their finger while the permission dialog or native start was in flight,
-    // stop immediately so Hold-to-Talk NEVER gets stuck in "Talking..."!
     if (!_talkPointerDown) {
       await _stopTalkback();
       return;
@@ -220,10 +208,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   Future<void> _restoreAudioIfNeeded() async {
     if (_resumeAudioAfterTalk && mounted) {
       _resumeAudioAfterTalk = false;
-      await NativeStreamBridge.startAudioListen(
-        url: widget.client.buildAudioListenUrl(_currentCamera),
-        userAgent: BlueIrisClient.browserUserAgent,
-      );
+      setState(() => _audioListening = true);
     }
   }
 
@@ -266,14 +251,10 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
     if (!mounted) return;
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    setState(() => _soloStreamEpoch++);
-    if (wasListening) {
-      setState(() => _audioListening = true);
-      await NativeStreamBridge.startAudioListen(
-        url: widget.client.buildAudioListenUrl(_currentCamera),
-        userAgent: BlueIrisClient.browserUserAgent,
-      );
-    }
+    setState(() {
+      _soloStreamEpoch++;
+      if (wasListening) _audioListening = true;
+    });
     _scheduleHudHide();
   }
 
@@ -324,12 +305,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                   if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
                 });
                 _trimPoolToActiveWindow(idx);
-                if (_audioListening) {
-                  await NativeStreamBridge.startAudioListen(
-                    url: widget.client.buildAudioListenUrl(widget.cameras[idx]),
-                    userAgent: BlueIrisClient.browserUserAgent,
-                  );
-                }
               },
               itemBuilder: (context, idx) {
                 final pageCam = widget.cameras[idx];
@@ -353,6 +328,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                       isAppActive: isCurrent || isAdjacent,
                       streamEpoch: _soloStreamEpoch,
                       showNameOverlay: false,
+                      enableAudio: isCurrent && _audioListening,
                       onTap: _toggleHud,
                       onAuthExpired: widget.onAuthExpired,
                     ),

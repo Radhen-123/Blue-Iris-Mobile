@@ -21,6 +21,7 @@ class LiveCameraTile extends StatefulWidget {
   final int streamEpoch;
   final bool showNameOverlay;
   final bool suppressUrlUpdates;
+  final bool enableAudio;
   final VoidCallback onTap;
   final VoidCallback onAuthExpired;
 
@@ -36,6 +37,7 @@ class LiveCameraTile extends StatefulWidget {
     required this.streamEpoch,
     this.showNameOverlay = true,
     this.suppressUrlUpdates = false,
+    this.enableAudio = false,
     required this.onTap,
     required this.onAuthExpired,
   });
@@ -99,6 +101,7 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
     final urlSettingsChanged = oldWidget.quality != widget.quality ||
         oldWidget.isGrid != widget.isGrid ||
         oldWidget.isCellular != widget.isCellular ||
+        oldWidget.enableAudio != widget.enableAudio ||
         (!oldWidget.isAppActive && widget.isAppActive) ||
         (oldWidget.suppressUrlUpdates && !widget.suppressUrlUpdates);
 
@@ -146,6 +149,7 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
       opaqueId: stream.opaqueId,
       isGrid: widget.isGrid,
       isCellular: widget.isCellular,
+      enableAudio: widget.enableAudio,
     );
     final fallbackUrl = widget.client.buildCompositorImageUrl(widget.camera);
 

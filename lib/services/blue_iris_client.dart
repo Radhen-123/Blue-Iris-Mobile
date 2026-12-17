@@ -26,6 +26,8 @@ class BlueIrisClient {
   List<String> _profileNames = const [];
   int _activeProfileIndex = -1;
   int _activeProfileLock = 0;
+  bool _isAdmin = false;
+  bool _canChangeProfile = true;
   String? _lastError;
   bool _usingLanEndpoint = false;
   DateTime _nextReconnectAllowedAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -47,6 +49,8 @@ class BlueIrisClient {
   List<String> get profileNames => _profileNames;
   int get activeProfileIndex => _activeProfileIndex;
   int get activeProfileLock => _activeProfileLock;
+  bool get isAdmin => _isAdmin;
+  bool get canChangeProfile => _canChangeProfile;
   String get activeProfileName {
     if (_activeProfileIndex >= 0 &&
         _activeProfileIndex < _profileNames.length &&
@@ -129,6 +133,20 @@ class BlueIrisClient {
             _systemName = sysName;
           }
           _serverVersion = (data['version'] as String?) ?? '';
+          _isAdmin = data['admin'] == true;
+          // Check Blue Iris non-admin "Allow profile changes" flag when present; otherwise default to admin
+          // (and if Blue Iris omits a dedicated key, allow attempt unless server explicitly rejects).
+          if (data.containsKey('profile_change')) {
+            _canChangeProfile = _isAdmin || data['profile_change'] == true;
+          } else if (data.containsKey('profiles_rw')) {
+            _canChangeProfile = _isAdmin || data['profiles_rw'] == true;
+          } else if (data.containsKey('profile') && data['profile'] is bool) {
+            _canChangeProfile = _isAdmin || data['profile'] == true;
+          } else if (data.containsKey('admin')) {
+            // Note: Blue Iris non-admin users with "Allow profile changes" may still have admin=false;
+            // we only disable if an explicit false permission flag or server rejection occurs.
+            _canChangeProfile = true;
+          }
           final rawProfiles = data['profiles'];
           if (rawProfiles is List) {
             _profileNames = rawProfiles.map((e) => (e?.toString() ?? '').trim()).toList();
@@ -238,7 +256,12 @@ class BlueIrisClient {
       }
       final data = resp['data'];
       if (data is Map && data['reason'] != null) {
-        return data['reason'].toString();
+        final reason = data['reason'].toString();
+        final lower = reason.toLowerCase();
+        if (lower.contains('admin') || lower.contains('permission') || lower.contains('denied')) {
+          _canChangeProfile = false;
+        }
+        return reason;
       }
       return 'Blue Iris rejected the profile change.';
     } catch (e) {
@@ -361,10 +384,12 @@ class BlueIrisClient {
     required String opaqueId,
     required bool isGrid,
     required bool isCellular,
+    bool enableAudio = false,
   }) {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
-    final base = '$_baseUrl/video/$id/2.0?session=$s&opaque=$opaqueId&audio=0&stream=0&extend=2&d2w=0';
+    final audioArg = (!isGrid && enableAudio) ? '1' : '0';
+    final base = '$_baseUrl/video/$id/2.0?session=$s&opaque=$opaqueId&audio=$audioArg&stream=0&extend=2&d2w=0';
 
     VideoQuality effective = quality;
     if (effective == VideoQuality.auto) {

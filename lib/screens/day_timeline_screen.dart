@@ -164,9 +164,10 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     if (!_motionOnly || !_isPlaying || _isDragging || _timeline.events.isEmpty) return;
     if (DateTime.now().difference(_lastGapSkipAt).inMilliseconds < 3000) return;
 
-    // If we are inside any Blue Iris event (with a small 4s tail grace), keep playing verbatim.
+    // Keep playing verbatim through the entire motion event (small 1.2s tail grace so we never cut off
+    // real footage while minimizing Blue Iris's dimmed pause before jumping to the next event).
     for (final ev in _timeline.events) {
-      if (renderedUtcMs >= ev.utcMs - 5000 && renderedUtcMs <= ev.endUtcMs + 4000) {
+      if (renderedUtcMs >= ev.utcMs - 5000 && renderedUtcMs <= ev.endUtcMs + 1200) {
         return;
       }
     }
@@ -1260,139 +1261,158 @@ class _RecordedCalendarSheetState extends State<_RecordedCalendarSheet> {
     ];
     const weekdays = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
-    return Container(
-      decoration: BoxDecoration(
-        color: sheetBg,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-        border: Border(top: BorderSide(color: borderColor)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
+    final media = MediaQuery.of(context);
+    final isLandscape = media.orientation == Orientation.landscape;
+
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: isLandscape ? 460 : double.infinity,
+          maxHeight: media.size.height * 0.90,
+        ),
+        child: Container(
+          decoration: BoxDecoration(
+            color: sheetBg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+            border: Border(top: BorderSide(color: borderColor)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(14, isLandscape ? 8 : 14, 14, isLandscape ? 10 : 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  IconButton(
-                    icon: Icon(Icons.chevron_left, color: onSurface),
-                    onPressed: () => setState(() {
-                      _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month - 1, 1);
-                    }),
-                  ),
-                  Expanded(
-                    child: Text(
-                      '${months[_visibleMonth.month - 1]} ${_visibleMonth.year}',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: onSurface, fontSize: 16, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(Icons.chevron_right, color: onSurface),
-                    onPressed: (_visibleMonth.year == today.year && _visibleMonth.month >= today.month)
-                        ? null
-                        : () => setState(() {
-                              _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month + 1, 1);
-                            }),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(today),
-                    child: const Text('Today', style: TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w700)),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  for (final wd in weekdays)
-                    Expanded(
-                      child: Center(
+                  Row(
+                    children: [
+                      IconButton(
+                        visualDensity: isLandscape ? VisualDensity.compact : VisualDensity.standard,
+                        icon: Icon(Icons.chevron_left, color: onSurface),
+                        onPressed: () => setState(() {
+                          _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month - 1, 1);
+                        }),
+                      ),
+                      Expanded(
                         child: Text(
-                          wd,
-                          style: TextStyle(color: onSurfaceVariant, fontSize: 11.5, fontWeight: FontWeight.w600),
+                          '${months[_visibleMonth.month - 1]} ${_visibleMonth.year}',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: onSurface,
+                            fontSize: isLandscape ? 14.5 : 16,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 7,
-                  mainAxisSpacing: 4,
-                  crossAxisSpacing: 4,
-                ),
-                itemCount: firstWeekday + daysInMonth,
-                itemBuilder: (context, idx) {
-                  if (idx < firstWeekday) return const SizedBox.shrink();
-                  final dayNum = idx - firstWeekday + 1;
-                  final date = DateTime(_visibleMonth.year, _visibleMonth.month, dayNum);
-                  final isFuture = date.isAfter(today);
-                  final isSelected = date == widget.selectedDay;
-                  final hasRec = widget.recordedDates.contains(date);
-
-                  return GestureDetector(
-                    onTap: isFuture ? null : () => Navigator.of(context).pop(date),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? const Color(0xFFDC2626)
-                            : hasRec
-                                ? const Color(0xFFF59E0B).withValues(alpha: isDark ? 0.16 : 0.14)
-                                : Colors.transparent,
-                        borderRadius: BorderRadius.circular(10),
-                        border: date == today && !isSelected
-                            ? Border.all(color: onSurfaceVariant.withValues(alpha: 0.5))
-                            : null,
+                      IconButton(
+                        visualDensity: isLandscape ? VisualDensity.compact : VisualDensity.standard,
+                        icon: Icon(Icons.chevron_right, color: onSurface),
+                        onPressed: (_visibleMonth.year == today.year && _visibleMonth.month >= today.month)
+                            ? null
+                            : () => setState(() {
+                                  _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month + 1, 1);
+                                }),
                       ),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            '$dayNum',
-                            style: TextStyle(
-                              color: isSelected
-                                  ? Colors.white
-                                  : isFuture
-                                      ? onSurfaceVariant.withValues(alpha: 0.3)
-                                      : onSurface,
-                              fontSize: 13.5,
-                              fontWeight: (isSelected || hasRec) ? FontWeight.w700 : FontWeight.w400,
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(today),
+                        child: const Text('Today', style: TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: isLandscape ? 2 : 6),
+                  Row(
+                    children: [
+                      for (final wd in weekdays)
+                        Expanded(
+                          child: Center(
+                            child: Text(
+                              wd,
+                              style: TextStyle(color: onSurfaceVariant, fontSize: 11, fontWeight: FontWeight.w600),
                             ),
                           ),
-                          if (hasRec)
-                            Container(
-                              margin: const EdgeInsets.only(top: 2),
-                              width: 5,
-                              height: 5,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isSelected ? Colors.white : const Color(0xFFF59E0B),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF59E0B)),
+                        ),
+                    ],
                   ),
-                  const SizedBox(width: 6),
-                  Text('Dates with recorded footage', style: TextStyle(color: onSurfaceVariant, fontSize: 11.5)),
+                  SizedBox(height: isLandscape ? 4 : 8),
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 7,
+                      mainAxisSpacing: isLandscape ? 3 : 4,
+                      crossAxisSpacing: isLandscape ? 3 : 4,
+                      childAspectRatio: isLandscape ? 1.85 : 1.0,
+                    ),
+                    itemCount: firstWeekday + daysInMonth,
+                    itemBuilder: (context, idx) {
+                      if (idx < firstWeekday) return const SizedBox.shrink();
+                      final dayNum = idx - firstWeekday + 1;
+                      final date = DateTime(_visibleMonth.year, _visibleMonth.month, dayNum);
+                      final isFuture = date.isAfter(today);
+                      final isSelected = date == widget.selectedDay;
+                      final hasRec = widget.recordedDates.contains(date);
+
+                      return GestureDetector(
+                        onTap: isFuture ? null : () => Navigator.of(context).pop(date),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? const Color(0xFFDC2626)
+                                : hasRec
+                                    ? const Color(0xFFF59E0B).withValues(alpha: isDark ? 0.16 : 0.14)
+                                    : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                            border: date == today && !isSelected
+                                ? Border.all(color: onSurfaceVariant.withValues(alpha: 0.5))
+                                : null,
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                '$dayNum',
+                                style: TextStyle(
+                                  color: isSelected
+                                      ? Colors.white
+                                      : isFuture
+                                          ? onSurfaceVariant.withValues(alpha: 0.3)
+                                          : onSurface,
+                                  fontSize: isLandscape ? 12 : 13.5,
+                                  fontWeight: (isSelected || hasRec) ? FontWeight.w700 : FontWeight.w400,
+                                ),
+                              ),
+                              if (hasRec)
+                                Container(
+                                  margin: EdgeInsets.only(top: isLandscape ? 1 : 2),
+                                  width: isLandscape ? 4 : 5,
+                                  height: isLandscape ? 4 : 5,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: isSelected ? Colors.white : const Color(0xFFF59E0B),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  SizedBox(height: isLandscape ? 4 : 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF59E0B)),
+                      ),
+                      const SizedBox(width: 6),
+                      Text('Dates with recorded footage', style: TextStyle(color: onSurfaceVariant, fontSize: 11)),
+                    ],
+                  ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
       ),
