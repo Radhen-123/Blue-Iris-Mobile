@@ -552,17 +552,16 @@ class BlueIrisStreamPlugin(
                                 }
                             }
                         }
-                        2 -> { // Status & Telemetry flags
+                        2 -> { // Status & Telemetry flags (exact Blue Iris protocol: [0]=Rec, [1]=Motion, [3]=Triggered)
                             readExact(input, statusLen, 1)
                             val rem = (statusLen[0].toInt() and 0xFF) - 6
                             if (rem < 0) break
                             if (rem > 0) {
                                 readExact(input, statusPayload, rem.coerceAtMost(statusPayload.size))
-                                if (rem >= 2) {
-                                    val flags = statusPayload[1].toInt() and 0xFF
-                                    val isRec = (flags and 0x02) != 0
-                                    val isMotion = (flags and 0x04) != 0
-                                    val isTrig = (flags and 0x08) != 0
+                                if (rem >= 5) {
+                                    val isRec = statusPayload[0].toInt() != 0
+                                    val isMotion = statusPayload[1].toInt() != 0
+                                    val isTrig = statusPayload[3].toInt() != 0
                                     val packed = (if (isRec) 1 else 0) or (if (isMotion) 2 else 0) or (if (isTrig) 4 else 0)
                                     if (packed != lastTelemetry) {
                                         lastTelemetry = packed
@@ -708,12 +707,13 @@ class BlueIrisStreamPlugin(
             return try {
                 val chMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
                 val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
-                    .coerceAtLeast(2048)
+                    .coerceAtLeast(4096)
+                val bufSize = maxOf(minBuf * 4, 16384) // Generous jitter buffer prevents crackle/drops on bursts
                 AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                             .build()
                     )
                     .setAudioFormat(
@@ -723,7 +723,7 @@ class BlueIrisStreamPlugin(
                             .setChannelMask(chMask)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBuf * 2)
+                    .setBufferSizeInBytes(bufSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
                     .also { it.play() }

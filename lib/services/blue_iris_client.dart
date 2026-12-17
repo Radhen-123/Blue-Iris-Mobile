@@ -411,7 +411,8 @@ class BlueIrisClient {
     };
 
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
-    return '$base&w=$w&h=$h&q=$qVal&kbps=$kbps&gop=$gop&zfl=1&preset=1$extra';
+    // Omit zfl=1 so Blue Iris sends complete, uncorrupted H.264 frames (no green horizontal macroblock tear lines)
+    return '$base&w=$w&h=$h&q=$qVal&kbps=$kbps&gop=$gop&preset=1$extra';
   }
 
   String buildCompositorImageUrl(CameraInfo camera) {

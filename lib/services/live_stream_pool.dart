@@ -89,6 +89,8 @@ class PooledCameraStream extends ChangeNotifier {
     _activeUrl = url;
     _activeFallbackUrl = fallbackImageUrl;
     try {
+      await LiveStreamPool.instance.waitForCreateSlot();
+      if (_disposed || _refCount == 0) return;
       final created = await NativeStreamBridge.createStream(
         url: url,
         fallbackImageUrl: fallbackImageUrl,
@@ -182,6 +184,19 @@ class LiveStreamPool {
   final Set<String> _previouslyLiveKeys = {};
   StreamSubscription<NativeStreamEvent>? _eventSub;
   int _opaqueSeq = 0;
+  DateTime _nextCreateSlot = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Lightly staggers concurrent stream creations (~55ms apart) so returning from Solo
+  /// or opening a 10-camera grid never chokes MediaCodec or Blue Iris with simultaneous handshakes.
+  Future<void> waitForCreateSlot() async {
+    final now = DateTime.now();
+    final scheduled = now.isAfter(_nextCreateSlot) ? now : _nextCreateSlot;
+    _nextCreateSlot = scheduled.add(const Duration(milliseconds: 55));
+    final delay = scheduled.difference(now);
+    if (delay > Duration.zero) {
+      await Future<void>.delayed(delay);
+    }
+  }
 
   bool wasPreviouslyLive(String siteId, String cameraId) =>
       _previouslyLiveKeys.contains('${siteId}_$cameraId');

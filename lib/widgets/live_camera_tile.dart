@@ -65,11 +65,11 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
   void _resetConnectingDelay() {
     _connectingDelayTimer?.cancel();
     final wasLive = LiveStreamPool.instance.wasPreviouslyLive(widget.siteId, widget.camera.id);
-    // For cameras that were already live (e.g. returning from Solo to Grid), wait 1.6s before
-    // showing the centered "Connecting..." pill so normal ~250ms re-locks feel seamless!
+    // For cameras that were already live (e.g. returning from Solo to Grid), wait 3.5s before
+    // showing the centered "Connecting..." pill so staggered re-locks feel completely seamless!
     _allowConnectingBadge = !wasLive;
     if (wasLive) {
-      _connectingDelayTimer = Timer(const Duration(milliseconds: 1600), () {
+      _connectingDelayTimer = Timer(const Duration(milliseconds: 3500), () {
         if (mounted && (_stream?.statusText != 'Live')) {
           setState(() => _allowConnectingBadge = true);
         }

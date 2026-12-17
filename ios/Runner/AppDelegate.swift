@@ -556,11 +556,10 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
                 guard rxBuffer.count >= rem else { return }
                 let payload = rxBuffer.prefix(rem)
                 rxBuffer.removeFirst(rem)
-                if rem >= 2 {
-                    let flags = payload[payload.index(payload.startIndex, offsetBy: 1)]
-                    let isRec = (flags & 0x02) != 0
-                    let isMotion = (flags & 0x04) != 0
-                    let isTrig = (flags & 0x08) != 0
+                if rem >= 5 {
+                    let isRec = payload[payload.startIndex] != 0
+                    let isMotion = payload[payload.index(payload.startIndex, offsetBy: 1)] != 0
+                    let isTrig = payload[payload.index(payload.startIndex, offsetBy: 3)] != 0
                     let packed = (isRec ? 1 : 0) | (isMotion ? 2 : 0) | (isTrig ? 4 : 0)
                     if packed != lastTelemetry {
                         lastTelemetry = packed
