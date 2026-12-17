@@ -394,15 +394,82 @@ class BlueIrisClient {
     }
   }
 
-  /// Controls camera IR / floodlight (`mode`: `'on'`, `'off'`, `'auto'`) via Blue Iris's
-  /// documented PTZ light codes (`35` = On, `34` = Off, `36` = Auto).
-  Future<bool> setFlashlightMode(String cameraId, String mode) async {
-    final btn = switch (mode) {
-      'on' => 35,
-      'off' => 34,
-      _ => 36,
-    };
-    return sendPtzCommand(cameraId, btn, upDown: 0);
+  /// Resolves the Blue Iris native MP4 export URL (`/file/clips/{path}?mp4=1...`)
+  /// for the exact recorded clip currently playing at `targetUtcMs`.
+  /// When `eventStartUtcMs` and `eventEndUtcMs` are provided (current motion/AI event),
+  /// exports just that event slice (capped to 5 min) instead of an entire 8-hour BVR file.
+  Future<String?> buildCurrentClipExportUrl(
+    String cameraId, {
+    required int targetUtcMs,
+    int? eventStartUtcMs,
+    int? eventEndUtcMs,
+  }) async {
+    final cur = _session;
+    if (cur == null || cur.isEmpty || isBackingOff) return null;
+    try {
+      final startSec = (targetUtcMs ~/ 1000) - (12 * 3600);
+      final endSec = (targetUtcMs ~/ 1000) + (12 * 3600);
+      final resp = await _postJson({
+        'cmd': 'cliplist',
+        'session': cur,
+        'camera': cameraId,
+        'startdate': startSec,
+        'enddate': endSec,
+        'tiles': false,
+      });
+      final data = resp['data'];
+      if (data is! List || data.isEmpty) return null;
+
+      String? matchedPath;
+      int matchedStartMs = 0;
+      int matchedDurMs = 0;
+      int bestDist = 1 << 60;
+
+      for (final item in data) {
+        if (item is! Map<String, dynamic>) continue;
+        final path = (item['path'] as String?)?.trim() ?? '';
+        if (path.isEmpty) continue;
+        final dateSec = (item['date'] as num?)?.toInt() ?? 0;
+        final msec = (item['msec'] as num?)?.toInt() ?? 0;
+        if (dateSec <= 0) continue;
+        final clipStart = dateSec * 1000;
+        final clipEnd = clipStart + (msec > 0 ? msec : 60000);
+
+        if (targetUtcMs >= clipStart - 5000 && targetUtcMs <= clipEnd + 5000) {
+          matchedPath = path;
+          matchedStartMs = clipStart;
+          matchedDurMs = msec > 0 ? msec : 60000;
+          break;
+        }
+        final dist = (targetUtcMs - clipStart).abs();
+        if (dist < bestDist) {
+          bestDist = dist;
+          matchedPath = path;
+          matchedStartMs = clipStart;
+          matchedDurMs = msec > 0 ? msec : 60000;
+        }
+      }
+
+      if (matchedPath == null) return null;
+
+      int sliceStartMs = matchedStartMs;
+      int sliceDurMs = matchedDurMs;
+
+      if (eventStartUtcMs != null && eventEndUtcMs != null && eventEndUtcMs > eventStartUtcMs) {
+        sliceStartMs = eventStartUtcMs.clamp(matchedStartMs, matchedStartMs + matchedDurMs);
+        sliceDurMs = (eventEndUtcMs - sliceStartMs).clamp(5000, 300000);
+      } else if (sliceDurMs > 180000) {
+        // Long continuous BVR file without an event boundary: export 60s centered around playhead
+        sliceStartMs = (targetUtcMs - 15000).clamp(matchedStartMs, matchedStartMs + matchedDurMs);
+        sliceDurMs = 60000;
+      }
+
+      final posOffsetMs = (sliceStartMs - matchedStartMs).clamp(0, matchedDurMs);
+      final encPath = Uri.encodeComponent(matchedPath);
+      return '$_baseUrl/file/clips/$encPath?session=$cur&mp4=1&pos=$posOffsetMs&dur=$sliceDurMs';
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Fetches recent alerts directly from Blue Iris `cmd: "alertlist"` (including any offline/signal alerts

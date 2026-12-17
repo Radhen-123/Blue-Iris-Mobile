@@ -58,8 +58,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
 
   bool _savingSnapshot = false;
   bool _forceRecording = false;
-  String _flashlightMode = 'auto'; // 'auto' | 'on' | 'off'
-  Timer? _flashlightRevertTimer;
 
   Timer? _hudTimer;
   int? _activePtzButton;
@@ -104,7 +102,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
   @override
   void dispose() {
     _stopActivePtz();
-    _flashlightRevertTimer?.cancel();
     NativeStreamBridge.stopTalkback();
     NativeStreamBridge.stopAudioListen();
     _hudTimer?.cancel();
@@ -345,118 +342,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     }
   }
 
-  Future<void> _selectFlashlightMode(String mode) async {
-    HapticFeedback.selectionClick();
-    _flashlightRevertTimer?.cancel();
-    final camId = _currentCamera.id;
-    setState(() => _flashlightMode = mode);
-    await widget.client.setFlashlightMode(camId, mode);
-
-    if (mode == 'on' || mode == 'off') {
-      _showToast('Flashlight ${mode.toUpperCase()} — returning to Auto in 10s');
-      _flashlightRevertTimer = Timer(const Duration(seconds: 10), () async {
-        await widget.client.setFlashlightMode(camId, 'auto');
-        if (mounted && _currentCamera.id == camId) {
-          setState(() => _flashlightMode = 'auto');
-        }
-      });
-    } else {
-      _showToast('Flashlight set to Auto');
-    }
-  }
-
-  void _showFlashlightPicker() {
-    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
-    if (isIos) {
-      showCupertinoModalPopup<void>(
-        context: context,
-        builder: (ctx) => CupertinoActionSheet(
-          title: const Text('Camera Flashlight'),
-          message: const Text('On / Off automatically reverts to Auto after 10 seconds.'),
-          actions: [
-            for (final opt in const [('on', 'On (10s)'), ('off', 'Off (10s)'), ('auto', 'Auto')])
-              CupertinoActionSheetAction(
-                onPressed: () {
-                  Navigator.of(ctx).pop();
-                  _selectFlashlightMode(opt.$1);
-                },
-                child: Text(
-                  _flashlightMode == opt.$1 ? '✓ ${opt.$2}' : opt.$2,
-                  style: TextStyle(
-                    color: _flashlightMode == opt.$1 ? const Color(0xFFEF4444) : null,
-                    fontWeight: _flashlightMode == opt.$1 ? FontWeight.w700 : FontWeight.w400,
-                  ),
-                ),
-              ),
-          ],
-          cancelButton: CupertinoActionSheetAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-        ),
-      );
-      return;
-    }
-
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF141821),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Camera Flashlight',
-                style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 2),
-              const Text(
-                'On or Off automatically switches back to Auto after 10 seconds.',
-                style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
-              ),
-              const SizedBox(height: 8),
-              for (final opt in const [
-                ('on', 'On', Icons.flashlight_on_rounded),
-                ('off', 'Off', Icons.flashlight_off_rounded),
-                ('auto', 'Auto', Icons.auto_mode_rounded),
-              ])
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(
-                    opt.$3,
-                    color: _flashlightMode == opt.$1 ? const Color(0xFFF59E0B) : Colors.white70,
-                    size: 20,
-                  ),
-                  title: Text(
-                    opt.$2,
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: _flashlightMode == opt.$1 ? FontWeight.w700 : FontWeight.w500,
-                    ),
-                  ),
-                  trailing: _flashlightMode == opt.$1
-                      ? const Icon(Icons.check_rounded, color: Color(0xFFF59E0B), size: 18)
-                      : null,
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    _selectFlashlightMode(opt.$1);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final cam = _currentCamera;
@@ -482,14 +367,12 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
               itemCount: widget.cameras.length,
               onPageChanged: (idx) async {
                 _stopActivePtz();
-                _flashlightRevertTimer?.cancel();
                 await _stopTalkback();
                 _zoomController.value = Matrix4.identity();
                 setState(() {
                   _currentIndex = idx;
                   _selectedQuality = VideoQuality.auto;
                   _forceRecording = false;
-                  _flashlightMode = 'auto';
                   if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
                 });
                 _trimPoolToActiveWindow(idx);
@@ -645,8 +528,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                               if (!_ptzOpen) _scheduleHudHide();
                             case 'record':
                               _toggleForceRecord();
-                            case 'flashlight':
-                              _showFlashlightPicker();
                           }
                         },
                         itemBuilder: (_) => [
@@ -710,29 +591,6 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                                     fontSize: 13.5,
                                   ),
                                 ),
-                              ],
-                            ),
-                          ),
-                          PopupMenuItem<String>(
-                            value: 'flashlight',
-                            height: 40,
-                            child: Row(
-                              children: [
-                                Icon(
-                                  _flashlightMode == 'off'
-                                      ? Icons.flashlight_off_rounded
-                                      : Icons.flashlight_on_rounded,
-                                  color: _flashlightMode == 'on' ? const Color(0xFFF59E0B) : Colors.white,
-                                  size: 18,
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    'Flashlight (${_flashlightMode[0].toUpperCase()}${_flashlightMode.substring(1)})',
-                                    style: const TextStyle(color: Colors.white, fontSize: 13.5),
-                                  ),
-                                ),
-                                const Icon(Icons.chevron_right_rounded, color: Color(0xFF9CA3AF), size: 18),
                               ],
                             ),
                           ),

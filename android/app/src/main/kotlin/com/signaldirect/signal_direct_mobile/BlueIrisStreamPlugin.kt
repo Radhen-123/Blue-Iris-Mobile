@@ -26,6 +26,8 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.io.BufferedInputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -163,6 +165,16 @@ class BlueIrisStreamPlugin(
                     result.success(saved)
                 }
             }
+            "saveVideoToGallery" -> {
+                val filePath = call.argument<String>("filePath") ?: ""
+                val fileName = call.argument<String>("fileName") ?: "clip_${System.currentTimeMillis()}.mp4"
+                if (filePath.isEmpty()) {
+                    result.success(false)
+                } else {
+                    val saved = saveMp4ToGallery(filePath, fileName)
+                    result.success(saved)
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -200,6 +212,37 @@ class BlueIrisStreamPlugin(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun saveMp4ToGallery(filePath: String, fileName: String): Boolean {
+        return try {
+            val srcFile = File(filePath)
+            if (!srcFile.exists() || srcFile.length() == 0L) return false
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Signal Direct")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(srcFile).use { input ->
+                    input.copyTo(out, bufferSize = 32 * 1024)
+                }
+                out.flush()
+            } ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
             true

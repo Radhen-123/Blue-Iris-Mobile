@@ -185,5 +185,21 @@ class NativeStreamBridge {
       return false;
     }
   }
+
+  /// Saves an exported MP4 video file natively to the device's Photos / Movies Gallery.
+  static Future<bool> saveVideoToGallery({
+    required String filePath,
+    required String fileName,
+  }) async {
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>('saveVideoToGallery', {
+        'filePath': filePath,
+        'fileName': fileName,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 

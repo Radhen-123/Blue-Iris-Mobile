@@ -168,6 +168,15 @@ final class BlueIrisStreamPlugin: NSObject, FlutterStreamHandler {
                 result(false)
             }
 
+        case "saveVideoToGallery":
+            if let filePath = args?["filePath"] as? String,
+               UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(filePath) {
+                UISaveVideoAtPathToSavedPhotosAlbum(filePath, nil, nil, nil)
+                result(true)
+            } else {
+                result(false)
+            }
+
         default:
             result(FlutterMethodNotImplemented)
         }

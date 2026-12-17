@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -45,7 +46,6 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   static const Color _colorPerson = Color(0xFFEF4444); // Red
   static const Color _colorMotion = Color(0xFF3B82F6); // Blue
   static const Color _colorVehicle = Color(0xFFF59E0B); // Amber
-  static const Color _colorAnimal = Color(0xFF10B981); // Green
 
   final TransformationController _zoomController = TransformationController();
   final String _opaqueId = 'tl_${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
@@ -72,6 +72,8 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
   bool _audioEnabled = false; // Muted by default (1-tap speaker to unmute at 1x)
 
   bool _landscapeHudVisible = true;
+  bool _savingSnapshot = false;
+  bool _exportingClip = false;
   Timer? _hudHideTimer;
   DateTime _lastGapSkipAt = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -434,6 +436,227 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
     _loadDay(next);
   }
 
+  void _showToast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg, style: const TextStyle(fontSize: 12.5)),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  Future<void> _saveTimelineSnapshot() async {
+    if (_savingSnapshot) return;
+    HapticFeedback.selectionClick();
+    setState(() => _savingSnapshot = true);
+    try {
+      final url = widget.client.buildTimelineJpegUrl(widget.camera, _playheadUtcMs);
+      final http = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..badCertificateCallback = (_, __, ___) => true;
+      try {
+        final req = await http.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 6));
+        req.headers.set(HttpHeaders.userAgentHeader, BlueIrisClient.browserUserAgent);
+        final resp = await req.close().timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) {
+          _showToast('Could not capture snapshot.');
+          return;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in resp.timeout(const Duration(seconds: 8))) {
+          builder.add(chunk);
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.length < 100) {
+          _showToast('Snapshot was empty.');
+          return;
+        }
+        final safeName = widget.camera.name.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+        final fileName = '${safeName}_$_playheadUtcMs.jpg';
+        final saved = await NativeStreamBridge.saveImageToGallery(bytes: bytes, fileName: fileName);
+        _showToast(saved ? 'Snapshot saved to Photos' : 'Could not save snapshot to Photos');
+      } finally {
+        http.close(force: true);
+      }
+    } catch (_) {
+      _showToast('Failed to save snapshot.');
+    } finally {
+      if (mounted) setState(() => _savingSnapshot = false);
+    }
+  }
+
+  Future<void> _exportCurrentClip() async {
+    if (_exportingClip) return;
+    HapticFeedback.selectionClick();
+    setState(() => _exportingClip = true);
+    _showToast('Exporting current clip…');
+
+    File? tempFile;
+    try {
+      // Match the exact motion/AI event currently playing so we only export this clip
+      TimelineEvent? currentEv;
+      for (final ev in _timeline.events) {
+        if (_playheadUtcMs >= ev.utcMs - 5000 && _playheadUtcMs <= ev.endUtcMs + 5000) {
+          currentEv = ev;
+          break;
+        }
+      }
+
+      final exportUrl = await widget.client.buildCurrentClipExportUrl(
+        widget.camera.id,
+        targetUtcMs: _playheadUtcMs,
+        eventStartUtcMs: currentEv?.utcMs,
+        eventEndUtcMs: currentEv?.endUtcMs,
+      );
+      if (exportUrl == null) {
+        _showToast('No recorded clip found at current time.');
+        return;
+      }
+
+      final safeName = widget.camera.name.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final fileName = '${safeName}_clip_$_playheadUtcMs.mp4';
+      tempFile = File('${Directory.systemTemp.path}${Platform.pathSeparator}$fileName');
+
+      final http = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 8)
+        ..badCertificateCallback = (_, __, ___) => true;
+      try {
+        final req = await http.getUrl(Uri.parse(exportUrl)).timeout(const Duration(seconds: 8));
+        req.headers.set(HttpHeaders.userAgentHeader, BlueIrisClient.browserUserAgent);
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+        if (resp.statusCode != 200) {
+          _showToast('Blue Iris rejected clip export (HTTP ${resp.statusCode}).');
+          return;
+        }
+        final sink = tempFile.openWrite();
+        try {
+          await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+            sink.add(chunk);
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+      } finally {
+        http.close(force: true);
+      }
+
+      if (!await tempFile.exists() || await tempFile.length() < 1024) {
+        _showToast('Exported clip was empty.');
+        return;
+      }
+
+      final saved = await NativeStreamBridge.saveVideoToGallery(
+        filePath: tempFile.path,
+        fileName: fileName,
+      );
+      _showToast(saved ? 'Clip saved to Photos' : 'Could not save clip to Photos');
+    } catch (_) {
+      _showToast('Clip export failed.');
+    } finally {
+      if (tempFile != null) {
+        try {
+          if (await tempFile.exists()) await tempFile.delete();
+        } catch (_) {}
+      }
+      if (mounted) setState(() => _exportingClip = false);
+    }
+  }
+
+  Widget _buildTimelineActionsMenu({
+    required bool isDark,
+    required bool isIos,
+    required Color onSurface,
+    bool glass = false,
+  }) {
+    return PopupMenuButton<String>(
+      tooltip: 'Snapshot & Export',
+      color: isDark || glass ? const Color(0xFF141821) : Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: isDark || glass ? const Color(0xFF2B3242) : const Color(0xFFE5E7EB),
+        ),
+      ),
+      onSelected: (action) {
+        if (action == 'snapshot') {
+          _saveTimelineSnapshot();
+        } else if (action == 'export') {
+          _exportCurrentClip();
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          value: 'snapshot',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(
+                isIos ? CupertinoIcons.camera : Icons.camera_alt_outlined,
+                color: glass ? Colors.white : onSurface,
+                size: 18,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                _savingSnapshot ? 'Saving Snapshot…' : 'Save Snapshot',
+                style: TextStyle(color: glass ? Colors.white : onSurface, fontSize: 13.5),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'export',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(
+                isIos ? CupertinoIcons.share : Icons.download_rounded,
+                color: glass ? Colors.white : onSurface,
+                size: 18,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                _exportingClip ? 'Exporting Clip…' : 'Export Current Clip',
+                style: TextStyle(color: glass ? Colors.white : onSurface, fontSize: 13.5),
+              ),
+            ],
+          ),
+        ),
+      ],
+      child: Container(
+        width: 30,
+        height: 30,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: glass
+              ? const Color(0xCC141822)
+              : (isDark ? const Color(0xFF171B24) : const Color(0xFFF1F5F9)),
+          border: Border.all(
+            color: glass
+                ? const Color(0xFF333B4E)
+                : (isDark ? const Color(0xFF2B3242) : const Color(0xFFCBD5E1)),
+          ),
+        ),
+        child: (_savingSnapshot || _exportingClip)
+            ? Padding(
+                padding: const EdgeInsets.all(7),
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.8,
+                  color: glass ? Colors.white : const Color(0xFFDC2626),
+                ),
+              )
+            : Icon(
+                isIos ? CupertinoIcons.ellipsis : Icons.more_horiz_rounded,
+                color: glass ? Colors.white : onSurface,
+                size: 17,
+              ),
+      ),
+    );
+  }
+
   Future<void> _openCalendarSheet() async {
     HapticFeedback.selectionClick();
     final picked = await showModalBottomSheet<DateTime>(
@@ -554,6 +777,13 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                         setState(() => _windowMinutes = _rangeChoices[(idx + 1) % _rangeChoices.length].$1);
                         _scheduleLandscapeHudHide();
                       },
+                    ),
+                    const SizedBox(width: 6),
+                    _buildTimelineActionsMenu(
+                      isDark: true,
+                      isIos: isIos,
+                      onSurface: Colors.white,
+                      glass: true,
                     ),
                   ],
                 ),
@@ -753,6 +983,14 @@ class _DayTimelineScreenState extends State<DayTimelineScreen> {
                           ),
                         ),
                       ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: _buildTimelineActionsMenu(
+                      isDark: isDark,
+                      isIos: isIos,
+                      onSurface: onSurface,
                     ),
                   ),
                 ],
