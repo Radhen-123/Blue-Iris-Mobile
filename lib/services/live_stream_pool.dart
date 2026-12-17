@@ -176,6 +176,7 @@ class PooledCameraStream extends ChangeNotifier {
 class LiveStreamPool {
   LiveStreamPool._() {
     _eventSub = NativeStreamBridge.events.listen(_onNativeEvent);
+    _loadHardwareDecoderLimit();
   }
 
   static final LiveStreamPool instance = LiveStreamPool._();
@@ -185,13 +186,32 @@ class LiveStreamPool {
   StreamSubscription<NativeStreamEvent>? _eventSub;
   int _opaqueSeq = 0;
   DateTime _nextCreateSlot = DateTime.fromMillisecondsSinceEpoch(0);
+  int _maxHardwareDecoders = 8;
 
-  /// Lightly staggers concurrent stream creations (~55ms apart) so returning from Solo
+  /// Real hardware H.264 decoder instance limit queried from Android MediaCodecList / iOS VideoToolbox.
+  int get maxHardwareDecoders => _maxHardwareDecoders;
+
+  /// Reserve 1 hardware decoder slot for instant Solo view; remaining slots serve Grid tiles.
+  int get maxGridHardwareStreams => (_maxHardwareDecoders - 1).clamp(3, 15);
+
+  /// Returns true if a Grid tile can acquire a dedicated hardware H.264 decoder without spilling
+  /// into slow, battery-draining CPU software decoding on budget devices.
+  bool canAcquireGridHardwareStream(String siteId, String cameraId) {
+    final key = '${siteId}_$cameraId';
+    if (_streams.containsKey(key)) return true;
+    return _streams.length < maxGridHardwareStreams;
+  }
+
+  Future<void> _loadHardwareDecoderLimit() async {
+    _maxHardwareDecoders = await NativeStreamBridge.getMaxHardwareDecoders();
+  }
+
+  /// Lightly staggers concurrent stream creations (~45ms apart) so returning from Solo
   /// or opening a 10-camera grid never chokes MediaCodec or Blue Iris with simultaneous handshakes.
   Future<void> waitForCreateSlot() async {
     final now = DateTime.now();
     final scheduled = now.isAfter(_nextCreateSlot) ? now : _nextCreateSlot;
-    _nextCreateSlot = scheduled.add(const Duration(milliseconds: 55));
+    _nextCreateSlot = scheduled.add(const Duration(milliseconds: 45));
     final delay = scheduled.difference(now);
     if (delay > Duration.zero) {
       await Future<void>.delayed(delay);
@@ -257,6 +277,7 @@ class LiveStreamPool {
   Future<void> disposeAll() async {
     final all = _streams.values.toList();
     _streams.clear();
+    _nextCreateSlot = DateTime.fromMillisecondsSinceEpoch(0);
     for (final s in all) {
       s._disposeNow(callNative: false);
     }

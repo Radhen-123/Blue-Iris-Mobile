@@ -396,7 +396,7 @@ class BlueIrisClient {
       if (isGrid) {
         effective = VideoQuality.q360p; // Crisp on 2-col phone tiles while cutting decode CPU/RAM by ~50%
       } else {
-        effective = isCellular ? VideoQuality.q720p : camera.nativeBestQuality;
+        effective = camera.nativeBestQuality; // Never compromise Solo quality on cellular or Wi-Fi
       }
     }
 
@@ -406,13 +406,22 @@ class BlueIrisClient {
       VideoQuality.q1080p => (1920, 1080, 23, 2400, 60, isGrid ? '&decode=-1' : ''),
       VideoQuality.q720p => (1280, 720, 24, 1200, 45, isGrid ? '&decode=-1' : ''),
       VideoQuality.q480p => (camera.isPanoramic ? 960 : 848, 480, 26, 650, 30, '&decode=-1'),
-      VideoQuality.q360p => (camera.isPanoramic ? 848 : 640, 368, 28, isCellular ? 320 : 450, 30, '&decode=-1'),
+      VideoQuality.q360p => (camera.isPanoramic ? 848 : 640, 368, 28, 450, 30, '&decode=-1'),
       VideoQuality.auto => (camera.isPanoramic ? 848 : 640, 368, 28, 450, 30, '&decode=-1'),
     };
 
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);
+    // On Cellular Grid tiles only, cap framerate to 12 fps without reducing resolution or bitrate
+    final fpsArg = (isGrid && isCellular) ? '&fps=12' : '';
     // Omit zfl=1 so Blue Iris sends complete, uncorrupted H.264 frames (no green horizontal macroblock tear lines)
-    return '$base&w=$w&h=$h&q=$qVal&kbps=$kbps&gop=$gop&preset=1$extra';
+    return '$base&w=$w&h=$h&q=$qVal&kbps=$kbps&gop=$gop&preset=1$fpsArg$extra';
+  }
+
+  /// Lightweight JPEG snapshot URL for instant cold-start tile backdrops and budget-device overflow tiles.
+  String buildSnapshotCacheUrl(CameraInfo camera, {int width = 420, int quality = 62}) {
+    final id = Uri.encodeComponent(camera.id);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    return '$_baseUrl/image/$id?session=${_session ?? ''}&w=$width&q=$quality&t=$ts';
   }
 
   String buildCompositorImageUrl(CameraInfo camera) {
@@ -572,10 +581,11 @@ class BlueIrisClient {
     final s = _session ?? '';
     final id = Uri.encodeComponent(camera.id);
     final clampedSpeed = speedPct.clamp(50, 800);
-    final boxW = isCellular ? 848 : 1280;
-    final boxH = isCellular ? 480 : 720;
-    final qVal = isCellular ? 30 : 28;
-    final kbps = isCellular ? 750 : 1400;
+    // Keep full HD playback quality on both Wi-Fi and cellular
+    const boxW = 1280;
+    const boxH = 720;
+    const qVal = 28;
+    const kbps = 1400;
     final skipArg = skipDeadAir ? '&skipdeadair=1' : '&skipdeadair=0';
     final audioArg = (enableAudio && clampedSpeed == 100) ? '1' : '0';
     final (w, h) = _computeAspectPreservingSize(camera, boxW, boxH);

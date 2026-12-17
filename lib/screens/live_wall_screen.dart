@@ -952,7 +952,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
         crossAxisCount: cols,
         mainAxisSpacing: isLandscape ? 2 : 4,
         crossAxisSpacing: isLandscape ? 2 : 4,
-        childAspectRatio: 16.0 / 9.0,
+        childAspectRatio: isLandscape ? (16.0 / 10.2) : (16.0 / 10.4),
       ),
       itemCount: cameras.length,
       itemBuilder: (context, idx) {

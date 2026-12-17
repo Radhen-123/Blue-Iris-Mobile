@@ -1,6 +1,7 @@
 import Foundation
 import Flutter
 import AVFoundation
+import AudioToolbox
 import VideoToolbox
 import CoreMedia
 import CoreVideo
@@ -222,6 +223,7 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     private var streamAudioEngine: AVAudioEngine?
     private var streamAudioNode: AVAudioPlayerNode?
     private var streamAudioFormat: AVAudioFormat?
+    private var aacDecoder: NativeAdtsAacDecoder?
 
     private var formatDesc: CMVideoFormatDescription?
     private var vtSession: VTDecompressionSession?
@@ -303,6 +305,8 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         streamAudioNode = nil
         streamAudioEngine = nil
         streamAudioFormat = nil
+        aacDecoder?.dispose()
+        aacDecoder = nil
         if let s = vtSession {
             VTDecompressionSessionInvalidate(s)
             vtSession = nil
@@ -863,12 +867,38 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
     }
 
     private func playEmbeddedAudioPacket(_ payload: Data) {
-        // Ignore ADTS AAC frames here if unsupported directly; play raw 16-bit LE PCM directly via AVAudioEngine
         guard payload.count >= 4 else { return }
         let bytes = [UInt8](payload)
-        if bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0 { return }
 
-        if streamAudioEngine == nil {
+        // Decode ADTS AAC frames natively via CoreAudio AudioConverter (matches Android AAC parity)
+        if bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0 {
+            if aacDecoder == nil {
+                aacDecoder = NativeAdtsAacDecoder()
+            }
+            if let decoded = aacDecoder?.decodeAdtsPacket(bytes), !decoded.pcm.isEmpty {
+                playPcm16Samples(decoded.pcm, sampleRate: decoded.sampleRate, channels: decoded.channels)
+            }
+            return
+        }
+
+        // Raw 16-bit LE PCM fallback
+        playPcm16Samples(bytes, sampleRate: streamAudioSampleRate, channels: streamAudioChannels)
+    }
+
+    private func playPcm16Samples(_ bytes: [UInt8], sampleRate: Double, channels: UInt32) {
+        let ch = max(1, min(2, Int(channels)))
+        let sr = max(8000.0, min(48000.0, sampleRate))
+
+        let formatChanged = streamAudioFormat == nil ||
+            abs((streamAudioFormat?.sampleRate ?? 0) - sr) > 1.0 ||
+            streamAudioFormat?.channelCount != UInt32(ch)
+
+        if streamAudioEngine == nil || formatChanged {
+            streamAudioNode?.stop()
+            streamAudioEngine?.stop()
+            streamAudioNode = nil
+            streamAudioEngine = nil
+            streamAudioFormat = nil
             do {
                 let av = AVAudioSession.sharedInstance()
                 try av.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
@@ -878,8 +908,8 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
             let node = AVAudioPlayerNode()
             guard let fmt = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
-                sampleRate: streamAudioSampleRate,
-                channels: streamAudioChannels,
+                sampleRate: sr,
+                channels: UInt32(ch),
                 interleaved: false
             ) else { return }
             eng.attach(node)
@@ -896,8 +926,7 @@ private final class NativeVideoToolboxStream: NSObject, FlutterTexture, URLSessi
         }
 
         guard let node = streamAudioNode, let fmt = streamAudioFormat else { return }
-        let ch = Int(streamAudioChannels)
-        let frameCount = payload.count / (2 * ch)
+        let frameCount = bytes.count / (2 * ch)
         guard frameCount > 0,
               let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frameCount)),
               let chData = buf.floatChannelData else { return }
@@ -1311,5 +1340,182 @@ private final class NativePushToTalkStreamer: NSObject, URLSessionTaskDelegate {
     private func appendLE<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
         var le = v.littleEndian
         withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+    }
+}
+
+private struct AacInputPacketContext {
+    var dataPtr: UnsafeMutableRawPointer?
+    var dataSize: UInt32
+    var packetDesc: AudioStreamPacketDescription
+    var consumed: Bool
+}
+
+private let aacConverterInputProc: AudioConverterComplexInputDataProc = {
+    _, ioNumberDataPackets, ioData, outDataPacketDescription, inUserData in
+    guard let userData = inUserData else {
+        ioNumberDataPackets.pointee = 0
+        return -1
+    }
+    let ctx = userData.assumingMemoryBound(to: AacInputPacketContext.self)
+    if ctx.pointee.consumed || ctx.pointee.dataPtr == nil || ctx.pointee.dataSize == 0 {
+        ioNumberDataPackets.pointee = 0
+        return 0
+    }
+    ctx.pointee.consumed = true
+    ioNumberDataPackets.pointee = 1
+    ioData.pointee.mNumberBuffers = 1
+    ioData.pointee.mBuffers.mNumberChannels = 0
+    ioData.pointee.mBuffers.mData = ctx.pointee.dataPtr
+    ioData.pointee.mBuffers.mDataByteSize = ctx.pointee.dataSize
+    if let outDesc = outDataPacketDescription {
+        outDesc.pointee = UnsafeMutablePointer(&ctx.pointee.packetDesc)
+    }
+    return noErr
+}
+
+/// Native Apple CoreAudio (AudioToolbox) ADTS AAC -> 16-bit LE PCM decoder.
+/// Zero third-party dependencies; decodes embedded AAC frames from Blue Iris `/video/` and `/time/` streams.
+private final class NativeAdtsAacDecoder {
+    private static let sampleRates: [Double] = [
+        96000, 88200, 64000, 48000, 44100, 32000,
+        24000, 22050, 16000, 12000, 11025, 8000, 7350
+    ]
+
+    private var converter: AudioConverterRef?
+    private var currentSampleRate: Double = 0
+    private var currentChannels: UInt32 = 0
+    private var pcmScratch = [UInt8](repeating: 0, count: 1024 * 2 * 2)
+
+    func decodeAdtsPacket(_ bytes: [UInt8]) -> (pcm: [UInt8], sampleRate: Double, channels: UInt32)? {
+        var outPcm = [UInt8]()
+        var off = 0
+        var lastSr: Double = currentSampleRate > 0 ? currentSampleRate : 16000
+        var lastCh: UInt32 = currentChannels > 0 ? currentChannels : 1
+
+        while off + 7 <= bytes.count {
+            if bytes[off] != 0xFF || (bytes[off + 1] & 0xF0) != 0xF0 {
+                off += 1
+                continue
+            }
+            let protectionAbsent = (bytes[off + 1] & 0x01) != 0
+            let headerLen = protectionAbsent ? 7 : 9
+            let freqIdx = Int((bytes[off + 2] >> 2) & 0x0F)
+            let sr = freqIdx < Self.sampleRates.count ? Self.sampleRates[freqIdx] : 16000
+            let rawCh = UInt32(((bytes[off + 2] & 0x01) << 2) | ((bytes[off + 3] >> 6) & 0x03))
+            let ch: UInt32 = rawCh == 2 ? 2 : 1
+            let frameLen = (Int(bytes[off + 3] & 0x03) << 11)
+                | (Int(bytes[off + 4]) << 3)
+                | Int((bytes[off + 5] >> 5) & 0x07)
+
+            if frameLen <= headerLen || off + frameLen > bytes.count {
+                break
+            }
+
+            let rawStart = off + headerLen
+            let rawLen = frameLen - headerLen
+            off += frameLen
+            lastSr = sr
+            lastCh = ch
+
+            ensureConverter(sampleRate: sr, channels: ch)
+            guard let conv = converter else { continue }
+
+            var rawFrame = Array(bytes[rawStart..<(rawStart + rawLen)])
+            let outBytesPerFrame = Int(ch) * 2
+            let maxOutBytes = 1024 * outBytesPerFrame
+            if pcmScratch.count < maxOutBytes {
+                pcmScratch = [UInt8](repeating: 0, count: maxOutBytes)
+            }
+
+            var outFrames: UInt32 = 1024
+            let status: OSStatus = rawFrame.withUnsafeMutableBytes { inRaw in
+                pcmScratch.withUnsafeMutableBytes { outRaw in
+                    var ctx = AacInputPacketContext(
+                        dataPtr: inRaw.baseAddress,
+                        dataSize: UInt32(rawLen),
+                        packetDesc: AudioStreamPacketDescription(
+                            mStartOffset: 0,
+                            mVariableFramesInPacket: 0,
+                            mDataByteSize: UInt32(rawLen)
+                        ),
+                        consumed: false
+                    )
+                    var outBufList = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(
+                            mNumberChannels: ch,
+                            mDataByteSize: UInt32(maxOutBytes),
+                            mData: outRaw.baseAddress
+                        )
+                    )
+                    return AudioConverterFillComplexBuffer(
+                        conv,
+                        aacConverterInputProc,
+                        &ctx,
+                        &outFrames,
+                        &outBufList,
+                        nil
+                    )
+                }
+            }
+
+            if (status == noErr || status == 0) && outFrames > 0 {
+                let producedBytes = min(Int(outFrames) * outBytesPerFrame, pcmScratch.count)
+                outPcm.append(contentsOf: pcmScratch[0..<producedBytes])
+            }
+        }
+
+        return outPcm.isEmpty ? nil : (outPcm, lastSr, lastCh)
+    }
+
+    private func ensureConverter(sampleRate: Double, channels: UInt32) {
+        if converter != nil && abs(currentSampleRate - sampleRate) < 1.0 && currentChannels == channels {
+            return
+        }
+        dispose()
+
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 1024,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        var outDesc = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: channels * 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: channels * 2,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        var newConv: AudioConverterRef?
+        let rc = AudioConverterNew(&inDesc, &outDesc, &newConv)
+        if rc == noErr {
+            converter = newConv
+            currentSampleRate = sampleRate
+            currentChannels = channels
+        }
+    }
+
+    func dispose() {
+        if let conv = converter {
+            AudioConverterDispose(conv)
+            converter = nil
+        }
+        currentSampleRate = 0
+        currentChannels = 0
+    }
+
+    deinit {
+        dispose()
     }
 }
