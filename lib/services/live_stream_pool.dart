@@ -15,6 +15,7 @@ class PooledCameraStream extends ChangeNotifier {
   int frameWidth;
   int frameHeight;
   String statusText = 'Connecting…';
+  bool everLive = false;
   bool isRecording;
   bool isMotion = false;
   bool isTriggered = false;
@@ -146,6 +147,7 @@ class PooledCameraStream extends ChangeNotifier {
       case 'status':
         if (ev.statusText != null && ev.statusText != statusText) {
           statusText = ev.statusText!;
+          if (statusText == 'Live') everLive = true;
           changed = true;
         }
       case 'authExpired':
@@ -177,13 +179,18 @@ class LiveStreamPool {
   static final LiveStreamPool instance = LiveStreamPool._();
 
   final Map<String, PooledCameraStream> _streams = {};
+  final Set<String> _previouslyLiveKeys = {};
   StreamSubscription<NativeStreamEvent>? _eventSub;
   int _opaqueSeq = 0;
+
+  bool wasPreviouslyLive(String siteId, String cameraId) =>
+      _previouslyLiveKeys.contains('${siteId}_$cameraId');
 
   void _onNativeEvent(NativeStreamEvent ev) {
     for (final s in _streams.values) {
       if (s.handle?.streamId == ev.streamId) {
         s._handleEvent(ev);
+        if (s.everLive) _previouslyLiveKeys.add(s.key);
         return;
       }
     }
@@ -220,15 +227,17 @@ class LiveStreamPool {
     });
   }
 
-  /// Disposes every pooled decoder EXCEPT `keepKey` (e.g. keeps the tapped camera at 0ms
-  /// when opening Solo Full Screen while immediately freeing all other 8-10 background decoders).
-  Future<void> disposeAllExcept(String keepKey) async {
-    final toRemove = _streams.values.where((s) => s.key != keepKey).toList();
+  /// Disposes every pooled decoder EXCEPT keys in `keepKeys` (e.g. keeps {prev, current, next}
+  /// warm in Solo for 0ms instant swiping while keeping total decoders <= 3!).
+  Future<void> disposeAllExceptKeys(Set<String> keepKeys) async {
+    final toRemove = _streams.values.where((s) => !keepKeys.contains(s.key)).toList();
     for (final s in toRemove) {
       _streams.remove(s.key);
       s._disposeNow(callNative: true);
     }
   }
+
+  Future<void> disposeAllExcept(String keepKey) => disposeAllExceptKeys({keepKey});
 
   Future<void> disposeAll() async {
     final all = _streams.values.toList();

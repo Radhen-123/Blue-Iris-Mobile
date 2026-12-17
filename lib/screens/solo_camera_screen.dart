@@ -67,10 +67,31 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
     _zoomController.addListener(_onZoomChanged);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _scheduleHudHide();
-    // Keep the tapped camera warm at 0ms while immediately releasing all other background grid decoders
-    // so Solo runs ultra-light with 1 single hardware decoder!
-    _pausedPoolForTimeline = true;
-    LiveStreamPool.instance.disposeAllExcept('${widget.siteId}_${_currentCamera.id}');
+    // Keep ONLY {prev, current, next} warm (max 3 decoders) so swiping Left/Right is 0ms instant
+    // while keeping Solo super light on CPU/RAM!
+    _trimPoolToActiveWindow(_currentIndex);
+  }
+
+  void _trimPoolToActiveWindow(int centerIdx) {
+    final keep = <String>{};
+    for (int i = centerIdx - 1; i <= centerIdx + 1; i++) {
+      if (i >= 0 && i < widget.cameras.length) {
+        keep.add('${widget.siteId}_${widget.cameras[i].id}');
+      }
+    }
+    LiveStreamPool.instance.disposeAllExceptKeys(keep);
+  }
+
+  void _goToAdjacentCamera(int delta) {
+    final target = _currentIndex + delta;
+    if (target < 0 || target >= widget.cameras.length) return;
+    HapticFeedback.selectionClick();
+    _pageController.animateToPage(
+      target,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+    _scheduleHudHide();
   }
 
   @override
@@ -290,6 +311,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
           children: [
             PageView.builder(
               controller: _pageController,
+              allowImplicitScrolling: true,
               physics: _isZoomed ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
               itemCount: widget.cameras.length,
               onPageChanged: (idx) async {
@@ -301,6 +323,7 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                   _selectedQuality = VideoQuality.auto;
                   if (!widget.cameras[idx].isPtzSupported) _ptzOpen = false;
                 });
+                _trimPoolToActiveWindow(idx);
                 if (_audioListening) {
                   await NativeStreamBridge.startAudioListen(
                     url: widget.client.buildAudioListenUrl(widget.cameras[idx]),
@@ -310,6 +333,8 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
               },
               itemBuilder: (context, idx) {
                 final pageCam = widget.cameras[idx];
+                final isCurrent = idx == _currentIndex;
+                final isAdjacent = (idx - _currentIndex).abs() == 1;
                 return GestureDetector(
                   onTap: _toggleHud,
                   onDoubleTap: _toggleDoubleTapZoom,
@@ -322,10 +347,10 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                       siteId: widget.siteId,
                       client: widget.client,
                       camera: pageCam,
-                      quality: idx == _currentIndex ? _selectedQuality : VideoQuality.auto,
-                      isGrid: false,
+                      quality: isCurrent ? _selectedQuality : VideoQuality.q360p,
+                      isGrid: !isCurrent, // Adjacent ±1 cameras pre-warm at ultra-light 360p for 0ms swipe!
                       isCellular: widget.isCellular,
-                      isAppActive: idx == _currentIndex,
+                      isAppActive: isCurrent || isAdjacent,
                       streamEpoch: _soloStreamEpoch,
                       showNameOverlay: false,
                       onTap: _toggleHud,
@@ -470,7 +495,65 @@ class _SoloCameraScreenState extends State<SoloCameraScreen> {
                 ),
               ),
 
-            // Clean, Unclipped Floating Bottom Action Bar: Speaker | Hold to Talk | Zoom | PTZ
+            // Center-Left & Center-Right Swipe Hint Arrows (appear & hide cleanly with the HUD)
+            if (_hudVisible && !_isZoomed && widget.cameras.length > 1) ...[
+              if (_currentIndex > 0)
+                Positioned(
+                  left: MediaQuery.of(context).padding.left + 10,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: () => _goToAdjacentCamera(-1),
+                      child: Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: const Color(0x9910141D),
+                          border: Border.all(color: const Color(0x55FFFFFF)),
+                        ),
+                        child: Icon(
+                          defaultTargetPlatform == TargetPlatform.iOS
+                              ? CupertinoIcons.chevron_left
+                              : Icons.chevron_left_rounded,
+                          color: Colors.white,
+                          size: 24,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_currentIndex < widget.cameras.length - 1)
+                Positioned(
+                  right: MediaQuery.of(context).padding.right + 10,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: () => _goToAdjacentCamera(1),
+                      child: Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: const Color(0x9910141D),
+                          border: Border.all(color: const Color(0x55FFFFFF)),
+                        ),
+                        child: Icon(
+                          defaultTargetPlatform == TargetPlatform.iOS
+                              ? CupertinoIcons.chevron_right
+                              : Icons.chevron_right_rounded,
+                          color: Colors.white,
+                          size: 24,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+
+            // Clean, Unclipped Floating Bottom Action Bar: Speaker | Hold to Talk | Timeline | PTZ
             if (_hudVisible || _talking)
               Positioned(
                 left: 16,

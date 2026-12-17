@@ -230,7 +230,7 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     // Keep grid streams warm in LiveStreamPool so Grid <-> Full Screen is 0ms instant (no "Connecting...")!
     setState(() => _inSolo = true);
 
-    final needsReattach = await Navigator.of(context).push<bool>(
+    final needsFullRefresh = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (_) => SoloCameraScreen(
           siteId: _activeSite.id,
@@ -246,7 +246,9 @@ class _LiveWallScreenState extends State<LiveWallScreen> with WidgetsBindingObse
     if (mounted) {
       setState(() {
         _inSolo = false;
-        if (needsReattach == true) {
+        // Only bump streamEpoch if Timeline Playback disposed the entire pool;
+        // normal Solo -> Grid returns keep {prev, current, next} warm at 0ms!
+        if (needsFullRefresh == true) {
           _streamEpoch++;
         }
       });

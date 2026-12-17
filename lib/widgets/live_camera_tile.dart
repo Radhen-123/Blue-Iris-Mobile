@@ -47,13 +47,31 @@ class LiveCameraTile extends StatefulWidget {
 class _LiveCameraTileState extends State<LiveCameraTile> {
   PooledCameraStream? _stream;
   Timer? _hideReleaseTimer;
+  Timer? _connectingDelayTimer;
   bool _isVisibleOnScreen = true;
+  bool _allowConnectingBadge = false;
 
   @override
   void initState() {
     super.initState();
+    _resetConnectingDelay();
     if (widget.isAppActive) {
       _attachAndEnsureStream();
+    }
+  }
+
+  void _resetConnectingDelay() {
+    _connectingDelayTimer?.cancel();
+    final wasLive = LiveStreamPool.instance.wasPreviouslyLive(widget.siteId, widget.camera.id);
+    // For cameras that were already live (e.g. returning from Solo to Grid), wait 1.6s before
+    // showing the centered "Connecting..." pill so normal ~250ms re-locks feel seamless!
+    _allowConnectingBadge = !wasLive;
+    if (wasLive) {
+      _connectingDelayTimer = Timer(const Duration(milliseconds: 1600), () {
+        if (mounted && (_stream?.statusText != 'Live')) {
+          setState(() => _allowConnectingBadge = true);
+        }
+      });
     }
   }
 
@@ -85,12 +103,16 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
         (oldWidget.suppressUrlUpdates && !widget.suppressUrlUpdates);
 
     if (urlSettingsChanged && _isVisibleOnScreen) {
+      if (oldWidget.suppressUrlUpdates && !widget.suppressUrlUpdates) {
+        _resetConnectingDelay();
+      }
       _attachAndEnsureStream();
     }
   }
 
   @override
   void dispose() {
+    _connectingDelayTimer?.cancel();
     _hideReleaseTimer?.cancel();
     _detachStream();
     super.dispose();
@@ -220,8 +242,8 @@ class _LiveCameraTileState extends State<LiveCameraTile> {
                   ),
                 ),
 
-              // Subtle connecting indicator ONLY until first frame renders
-              if (statusText != 'Live')
+              // Subtle connecting indicator ONLY until first frame renders (delayed briefly on warm re-attach)
+              if (statusText != 'Live' && _allowConnectingBadge)
                 Center(
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
