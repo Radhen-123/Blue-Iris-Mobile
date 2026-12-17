@@ -87,7 +87,9 @@ class BlueIrisStreamPlugin(
 
                 val streamId = nextId.getAndIncrement()
                 val producer = textureRegistry.createSurfaceProducer()
-                producer.setSize(width.coerceIn(160, 3840), height.coerceIn(120, 2160))
+                val alignedW = (width.coerceIn(160, 3840) + 15) and 15.inv()
+                val alignedH = (height.coerceIn(120, 2160) + 15) and 15.inv()
+                producer.setSize(alignedW, alignedH)
 
                 val stream = NativeHardwareStream(
                     streamId = streamId,
@@ -411,9 +413,8 @@ class BlueIrisStreamPlugin(
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime decode priority
                                     }
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isTimelineStream) {
-                                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                                    }
+                                    // Omit KEY_LOW_LATENCY=1: it causes horizontal yellow/green/blue chroma band
+                                    // corruption on Android hardware & emulator H.264 decoders.
                                     c.configure(fmt, producer.surface, null, 0)
                                     c.start()
                                     codec = c
